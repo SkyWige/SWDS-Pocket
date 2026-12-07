@@ -5,13 +5,22 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// Подпись: в CI ключ приходит из секретов (SIGNING_KEYSTORE_B64 + SIGNING_PASSWORD) → app/release.jks.
-// Без секретов используется запасной ключ ci-fallback.jks из репозитория (только для проб: он публичный).
-val releaseJks = file("release.jks")
+// Для обновления установленной версии требуется исходный приватный keystore. Тестовый ключ включается только явно.
+val releaseJks = file(System.getenv("SWDS_KEYSTORE_PATH") ?: "release.jks")
 val signPassword: String = System.getenv("SIGNING_PASSWORD") ?: ""
+val signingKeyPassword: String = System.getenv("SWDS_KEY_PASSWORD") ?: signPassword
+val signingKeyAlias: String = System.getenv("SWDS_KEY_ALIAS") ?: "swds"
 val useRelease = releaseJks.exists() && signPassword.isNotEmpty()
+val allowTestKey = System.getenv("SWDS_ALLOW_TEST_KEY") == "true"
+if (!useRelease && !allowTestKey) {
+    throw GradleException(
+        "Для безопасного обновления нужен исходный приватный keystore приложения. " +
+        "Положите его в app/release.jks и задайте SIGNING_PASSWORD. " +
+        "Тестовый ключ разрешается только явно через SWDS_ALLOW_TEST_KEY=true."
+    )
+}
 val ver = Properties().apply { file("../version.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) } }
-val buildNumber = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+val buildNumber = (System.getenv("SWDS_VERSION_CODE") ?: "47").toInt()
 
 android {
     namespace = "ru.skywige.swds"
@@ -30,8 +39,8 @@ android {
             if (useRelease) {
                 storeFile = releaseJks
                 storePassword = signPassword
-                keyAlias = "swds"
-                keyPassword = signPassword
+                keyAlias = signingKeyAlias
+                keyPassword = signingKeyPassword
             } else {
                 storeFile = file("ci-fallback.jks")
                 storePassword = "swds-fallback"

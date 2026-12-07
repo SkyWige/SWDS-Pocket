@@ -22,7 +22,7 @@ object Actions {
     /** Выполнить команду; onDone вызывается в фоновом потоке. */
     fun run(ctx: Context, command: String, args: JSONObject, okToast: String? = null, onDone: ((Boolean) -> Unit)? = null) {
         val app = ctx.applicationContext
-        Thread {
+        val accepted = PocketExecutors.execute("action-$command") {
             var ok = false
             try {
                 val r = Api.execute(app, command, args)
@@ -36,7 +36,11 @@ object Actions {
                 } else Events.toast(app, "⚠ " + (e.message ?: "Ошибка"))
             }
             onDone?.invoke(ok)
-        }.start()
+        }
+        if (!accepted) {
+            Events.toast(app, "⚠ Слишком много фоновых операций. Повторите позже.")
+            onDone?.invoke(false)
+        }
     }
 
     /** Действие строки виджета / быстрой кнопки: {command,args,confirm,toast} | {url} | {open} | {input} | {sync} | {pick} */
@@ -84,7 +88,7 @@ class ActionReceiver : BroadcastReceiver() {
                 if (reply != null) body.put("value", reply)
                 else body.put("index", intent.getIntExtra("index", 0)).put("value", intent.getStringExtra("value"))
                 val pending = goAsync()
-                Thread {
+                val accepted = PocketExecutors.execute("notification-answer") {
                     try {
                         val r = Api.post(app, "/modules/mobile/api/answer", body)
                         Notifier.closeAsk(app, pid, if (r.optBoolean("ok")) "✅ Ответ отправлен: ${reply ?: intent.getStringExtra("value")}"
@@ -92,7 +96,11 @@ class ActionReceiver : BroadcastReceiver() {
                     } catch (e: Exception) {
                         Notifier.closeAsk(app, pid, "⚠ Нет связи с SWDS: ответ не отправлен")
                     } finally { pending.finish() }
-                }.start()
+                }
+                if (!accepted) {
+                    Notifier.closeAsk(app, pid, "⚠ Приложение занято: ответ не отправлен")
+                    pending.finish()
+                }
             }
             A_NOTIF_CMD -> {
                 val cmd = intent.getStringExtra("command") ?: return

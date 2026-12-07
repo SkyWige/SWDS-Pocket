@@ -127,10 +127,12 @@ object Discovery {
     }
 
     private fun works(ctx: Context, url: String, token: String): Boolean = runCatching {
-        val c = Api.open(url, "/modules/mobile/api/hello", "GET", token, 3000, 6000)
-        val code = c.responseCode
-        c.disconnect()
-        code == 200
+        val c = Api.open(ctx, url, "/modules/mobile/api/hello", "GET", token, 3000, 6000, allowFirstUse = true)
+        try {
+            val code = c.responseCode
+            if (code == 200) ServerTrust.pinIfMissing(ctx, url, c)
+            code == 200
+        } finally { c.disconnect() }
     }.getOrDefault(false)
 
     /**

@@ -15,6 +15,8 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.io.IOException
+import java.util.concurrent.ThreadLocalRandom
 
 /**
  * Постоянное соединение с SWDS (Server-Sent Events): уведомления, вопросы, файлы, буфер обмена
@@ -51,7 +53,12 @@ class PushService : Service() {
         netCb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 kick(reconnect = true)
+                ConnectionManager.retryNow()
                 if (Prefs(this@PushService).subEnabled) SubKick.soon(this@PushService)   // связь появилась — слить офлайн-правки
+            }
+            override fun onLost(network: Network) {
+                // Сам обрыв будет зафиксирован циклом SSE. Не считаем один и тот же обрыв дважды.
+                kick(reconnect = true)
             }
         }
         runCatching { cm.registerDefaultNetworkCallback(netCb!!) }
@@ -63,10 +70,10 @@ class PushService : Service() {
     }
 
     private fun reportAsync(delayMs: Long = 0) {
-        Thread {
-            if (delayMs > 0) runCatching { Thread.sleep(delayMs) }
+        PocketExecutors.execute("device-report") {
+            if (delayMs > 0) Thread.sleep(delayMs)
             runCatching { Device.send(this) }
-        }.start()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -120,13 +127,16 @@ class PushService : Service() {
                     status("Телефон отвязан от сервера")
                     p.unpair(); stopSelf(); return
                 }
-                status("Нет связи с SWDS — повтор через ${backoff} с")
+                ConnectionManager.streamFailed(this, e.message ?: "Ошибка соединения")
+                status("Нет связи с SWDS · повторное подключение")
             } catch (e: Exception) {
-                status("Нет связи с SWDS — повтор через ${backoff} с")
+                ConnectionManager.streamFailed(this, e.message ?: "Поток событий прерван")
+                status("Нет связи с SWDS · повторное подключение")
             }
             if (!running) break
-            synchronized(wake) { runCatching { wake.wait(backoff * 1000) } }
-            backoff = minOf(backoff * 2, 120)
+            val jitter = ThreadLocalRandom.current().nextLong(0, maxOf(1, backoff / 3))
+            synchronized(wake) { runCatching { wake.wait((backoff + jitter) * 1000) } }
+            backoff = minOf((backoff * 2), 90)
             firstConnect = firstConnect || backoff > 30
         }
     }
@@ -135,35 +145,47 @@ class PushService : Service() {
         val after = Prefs(this).lastQueueId
         Api.withServer(this, "/modules/mobile/api/stream?after=$after", "GET", 10000, 75000) { c ->
             conn = c
-            c.setRequestProperty("Accept", "text/event-stream")
-            val code = c.responseCode
-            if (code == 401 || code == 403) throw ApiException("Нет доступа", 401)
-            if (code >= 400) throw ApiException("Ошибка $code", code)
-            status("На связи · ${Prefs(this).activeServer.substringAfter("://")}")
-            reportAsync()
-            Thread {                                             // связь есть — отправить накопленное без сети
-                runCatching { if (OfflineQueue.count(this) > 0) OfflineQueue.flush(this) }
-                runCatching { FeedStore.flush(this) }
-            }.start()
-            Prefs(this).lastStreamOk = System.currentTimeMillis()
-            BufferedReader(InputStreamReader(c.inputStream, Charsets.UTF_8)).use { r ->
-                val data = StringBuilder()
-                while (running) {
-                    val line = r.readLine() ?: break
-                    when {
-                        line.isEmpty() -> {
-                            if (data.isNotEmpty()) {
-                                runCatching { Events.handle(this, JSONObject(data.toString())) }
-                                data.setLength(0)
+            try {
+                c.setRequestProperty("Accept", "text/event-stream")
+                val code = c.responseCode
+                if (code == 401 || code == 403) throw ApiException("Нет доступа", 401)
+                if (code >= 400) throw ApiException("Ошибка $code", code)
+                val connectedUrl = c.url
+                val server = "${connectedUrl.protocol}://${connectedUrl.authority}"
+                // Api.withServer может подключить резервный адрес. Запоминаем именно тот,
+                // который реально открыл SSE, а не прежний activeServer.
+                Prefs(this).activeServer = server
+                ServerTrust.pinIfMissing(this, server, c)
+                status("На связи · ${server.substringAfter("://")}")
+                ConnectionManager.streamConnected(this, server)
+                reportAsync()
+                PocketExecutors.execute("flush-pending") {
+                    runCatching { if (OfflineQueue.count(this) > 0) OfflineQueue.flush(this) }
+                    runCatching { FeedStore.flush(this) }
+                }
+                Prefs(this).lastStreamOk = System.currentTimeMillis()
+                BufferedReader(InputStreamReader(c.inputStream, Charsets.UTF_8)).use { r ->
+                    val data = StringBuilder()
+                    while (running) {
+                        val line = r.readLine() ?: break
+                        when {
+                            line.isEmpty() -> {
+                                if (data.isNotEmpty()) {
+                                    runCatching { Events.handle(this, JSONObject(data.toString())) }
+                                    data.setLength(0)
+                                }
+                                Prefs(this).lastStreamOk = System.currentTimeMillis()
                             }
-                            Prefs(this).lastStreamOk = System.currentTimeMillis()
+                            line.startsWith("data:") -> data.append(line.substring(5).trim())
+                            line.startsWith(":") -> Prefs(this).lastStreamOk = System.currentTimeMillis()
                         }
-                        line.startsWith("data:") -> data.append(line.substring(5).trim())
-                        line.startsWith(":") -> Prefs(this).lastStreamOk = System.currentTimeMillis()
                     }
                 }
+                if (running) throw IOException("Поток событий завершился")
+            } finally {
+                runCatching { c.disconnect() }
+                if (conn === c) conn = null
             }
-            c.disconnect()
         }
     }
 

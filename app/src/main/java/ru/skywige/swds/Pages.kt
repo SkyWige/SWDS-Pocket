@@ -3,6 +3,7 @@ package ru.skywige.swds
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.appwidget.AppWidgetManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -43,8 +44,26 @@ abstract class LocalPageActivity : Activity() {
         web.setBackgroundColor(pal.bg)
         web.settings.javaScriptEnabled = true
         web.settings.domStorageEnabled = true
-        web.webViewClient = WebViewClient()
-        web.webChromeClient = WebChromeClient()
+        web.webViewClient = object : WebViewClient() {
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (page == "settings") {
+                    val section = intent.getStringExtra("section")
+                    if (section in setOf("link", "health", "sub", "sync", "notify", "assist", "view", "data"))
+                        view.evaluateJavascript("document.querySelector('[data-s=\"$section\"]')?.click()", null)
+                }
+            }
+        }
+        web.webChromeClient = object : WebChromeClient() {
+            override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: android.webkit.JsResult): Boolean {
+                AlertDialog.Builder(this@LocalPageActivity)
+                    .setMessage(message ?: "Подтвердить действие?")
+                    .setPositiveButton("Продолжить") { _, _ -> result.confirm() }
+                    .setNegativeButton("Отмена") { _, _ -> result.cancel() }
+                    .setOnCancelListener { result.cancel() }
+                    .show()
+                return true
+            }
+        }
         web.addJavascriptInterface(JsBridge(), "Pocket")
         setContentView(web)
         web.loadUrl("file:///android_asset/$page.html")
@@ -168,10 +187,11 @@ abstract class LocalPageActivity : Activity() {
         @JavascriptInterface
         fun call(id: String, method: String, args: String) {
             val a = runCatching { JSONObject(args) }.getOrDefault(JSONObject())
-            Thread {
+            val accepted = PocketExecutors.execute("page-$method") {
                 val r = try { handle(id, method, a) } catch (e: Exception) { err(e.message) }
                 if (r != null) reply(id, r)
-            }.start()
+            }
+            if (!accepted) reply(id, err("Приложение занято. Повторите действие через несколько секунд."))
         }
     }
 
@@ -241,7 +261,7 @@ object Bridge {
         val errors = ArrayList<String>()
         for (u in urls.distinct()) {
             try {
-                val r = Api.pair(u, code, name, Build.MANUFACTURER + " " + Build.MODEL)
+                val r = Api.pair(act, u, code, name, Build.MANUFACTURER + " " + Build.MODEL)
                 if (!r.optBoolean("ok")) { errors.add(r.optString("error")); continue }
                 val servers = ArrayList<String>()
                 servers.add(u)
@@ -362,6 +382,11 @@ class SettingsActivity : LocalPageActivity() {
                 PushService.start(this, reconnect = true)
                 ok(JSONObject().put("server", p.activeServer).put("ms", System.currentTimeMillis() - t0)
                     .put("user", r.optString("user")).put("device", r.optJSONObject("device")))
+            }
+            "tls_reset_pin" -> {
+                val host = Uri.parse(p.activeServer).host ?: return err("Не удалось определить адрес сервера")
+                ServerTrust.resetPin(this, host)
+                ok(JSONObject().put("host", host).put("message", "Доверие к сертификату сброшено. Следующее подключение закрепит текущий сертификат."))
             }
             "test_notify" -> {
                 Notifier.show(this, JSONObject().put("id", 99).put("title", "🧪 Проверка").put("body", "Так выглядят уведомления SWDS")

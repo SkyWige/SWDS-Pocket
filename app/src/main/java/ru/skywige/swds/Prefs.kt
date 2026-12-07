@@ -39,6 +39,25 @@ class Prefs(ctx: Context) {
         get() = sp.getString("server_name", "SWDS") ?: "SWDS"
         set(v) = sp.edit().putString("server_name", v).apply()
 
+    /** SHA-256 отпечатки TLS-сертификатов, закреплённые отдельно для каждого hostname. */
+    var serverPins: JSONObject
+        get() = runCatching { JSONObject(sp.getString("server_pins", "{}") ?: "{}") }.getOrDefault(JSONObject())
+        set(v) = sp.edit().putString("server_pins", v.toString()).apply()
+
+    fun serverPin(host: String): String? = serverPins.optString(host.lowercase()).takeIf { it.isNotBlank() }
+
+    fun setServerPin(host: String, fingerprint: String) {
+        val pins = serverPins
+        pins.put(host.lowercase(), fingerprint.uppercase())
+        serverPins = pins
+    }
+
+    fun clearServerPin(host: String) {
+        val pins = serverPins
+        pins.remove(host.lowercase())
+        serverPins = pins
+    }
+
     var lastQueueId: Long
         get() = sp.getLong("last_queue_id", 0L)
         set(v) = sp.edit().putLong("last_queue_id", v).apply()
@@ -301,6 +320,22 @@ class Prefs(ctx: Context) {
 
     fun quickCache(): JSONArray = hello.optJSONArray("quick") ?: JSONArray()
 
+
+    /** Закреплённые серверные разделы на локальной главной Pocket. */
+    var favoriteModules: List<String>
+        get() = jsonList(sp.getString("favorite_modules", "[]"))
+        set(v) = sp.edit().putString("favorite_modules", JSONArray(v.distinct().take(24)).toString()).apply()
+
+    /** Последние открытые разделы Pocket, newest first. */
+    var recentModules: List<String>
+        get() = jsonList(sp.getString("recent_modules", "[]"))
+        set(v) = sp.edit().putString("recent_modules", JSONArray(v.distinct().take(12)).toString()).apply()
+
+    fun rememberModule(path: String) {
+        if (!path.startsWith("/") || path.startsWith("//")) return
+        recentModules = listOf(path) + recentModules.filter { it != path }
+    }
+
     /** Правила синхронизации папок телефона → SWDS: [{id, uri, name, dest, dest_label, mode}] */
     var syncRules: JSONArray
         get() = runCatching { JSONArray(sp.getString("sync_rules", "[]")) }.getOrDefault(JSONArray())
@@ -326,13 +361,15 @@ class Prefs(ctx: Context) {
 
     fun unpair() {
         sp.edit().remove("token").remove("device_id").remove("last_queue_id").remove("active_server")
-            .remove("pass_pair").remove("pass_bio").remove("games_synced").apply()
+            .remove("pass_pair").remove("pass_bio").remove("games_synced").remove("server_pins").apply()
     }
 
     /** Состояние для страниц настроек (assets). */
     fun toJson(): JSONObject = JSONObject().apply {
         put("servers", JSONArray(servers)); put("active_server", activeServer); put("device_name", deviceName)
         put("device_id", deviceId); put("server_name", serverName); put("paired", paired); put("server_id", serverId)
+        put("favorite_modules", JSONArray(favoriteModules)); put("recent_modules", JSONArray(recentModules))
+        put("server_pins", serverPins)
         put("persistent_push", persistentPush); put("report_location", reportLocation); put("report_device", reportDevice)
         put("track_routes", trackRoutes); put("track_interval", trackInterval)
         put("track_mode", trackMode); put("places_interval", placesInterval)

@@ -21,6 +21,8 @@
     <label class="f">Адреса SWDS (по одному в строке; сначала домашний, потом внешний)
       <textarea id="servers" autocapitalize="off" spellcheck="false" style="min-height:80px"></textarea></label>
     <label class="f">Имя телефона<input type="text" id="dname"></label>
+    <div class="row"><div class="t"><b>Сертификат HTTPS</b><small id="tls-pin">Проверка сертификата сервера</small></div><button class="btn sm" id="tls-reset">Сбросить</button></div>
+    <p class="muted">При первом защищённом подключении Pocket запоминает SHA-256 сертификата сервера. Если сертификат неожиданно изменился, приложение остановит соединение. Сбрасывайте закрепление только после проверки нового сертификата на своём сервере.</p>
     <div class="btns"><button class="btn" id="find-srv">🔍 Найти в сети</button><button class="btn pri" id="save-srv">Сохранить</button></div>
   </div>
 
@@ -225,6 +227,10 @@ function render() {
   $("srv").textContent = st.active_server || "—";
   $("servers").value = (st.servers || []).join("\n");
   $("dname").value = st.device_name || "";
+  const activeHost = (() => { try { return new URL(st.active_server).hostname.toLowerCase(); } catch(e) { return ""; } })();
+  const pin = activeHost && st.server_pins ? st.server_pins[activeHost] : "";
+  $("tls-pin").textContent = pin ? `Закреплён SHA-256: ${pin.slice(0, 24)}…` : "Сертификат ещё не закреплён или сервер использует HTTP";
+  $("tls-reset").disabled = !pin;
   $("push").checked = !!st.persistent_push;
   $("rdev").checked = !!st.report_device;
   $("rscreen").checked = !!st.screen_time_enabled;
@@ -336,6 +342,12 @@ $("save-srv").onclick = async () => {
     .map(s => /^https?:\/\//.test(s) ? s : "http://" + s);
   const r = await P.call("save", { servers, device_name: $("dname").value });
   toast(r.ok ? "Сохранено" : r.error); render();
+};
+$("tls-reset").onclick = async () => {
+  if (!confirm("Сбросить закреплённый сертификат активного сервера? Делайте это только если вы проверили новый сертификат на самом сервере.")) return;
+  const r = await P.call("tls_reset_pin");
+  toast(r.ok ? "Закрепление сброшено. Следующее подключение запросит новый сертификат." : (r.error || "Не удалось сбросить"));
+  render();
 };
 $("push").onchange = () => P.call("save", { persistent_push: $("push").checked });
 $("rdev").onchange = () => P.call("save", { report_device: $("rdev").checked });

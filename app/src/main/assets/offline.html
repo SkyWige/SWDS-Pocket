@@ -65,7 +65,7 @@ body { padding: 0 0 40px; }
 <body>
 <div class="hd">
   <div class="ic" id="hd-ic">📡</div>
-  <div class="sp"><h2 id="hd-t">SWDS не отвечает</h2><p id="hd-s"></p></div>
+  <div class="sp"><h2 id="hd-t">Нет связи с сервером</h2><p id="hd-s"></p></div>
   <button class="btn sm" id="b-lib" title="Книги в телефоне" onclick="window.SWDSPocket && SWDSPocket.openLibrary()">📚</button>
   <button class="btn sm" title="Мои места — журнал на телефоне" onclick="window.SWDSPocket && SWDSPocket.openPlaces && SWDSPocket.openPlaces()">📍</button>
   <button class="btn sm" title="Игры телефона" onclick="window.SWDSPocket && SWDSPocket.openPhoneGames && SWDSPocket.openPhoneGames()">🕹</button>
@@ -160,7 +160,7 @@ function render() {
   const f = RAW.fetched || RAW.generated_at * 1000 || 0;
   const reason = decodeURIComponent((location.hash || "").slice(1));
   $("hd-ic").textContent = manual ? "📴" : "📡";
-  $("hd-t").textContent = manual ? "Данные на телефоне" : "SWDS не отвечает";
+  $("hd-t").textContent = manual ? "Данные на телефоне" : "Нет связи с сервером";
   $("hd-s").textContent = [manual ? "" : (reason && reason !== "manual" ? reason : ""),
     f ? "снимок от " + new Date(f).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "снимка ещё нет",
     q ? `в очереди: ${q}` : ""].filter(Boolean).join(" · ");

@@ -71,15 +71,18 @@ class PassActivity : LocalPageActivity() {
                 main.post {
                     PassBio.reveal(this) { master, msg ->
                         if (master == null) reply(id, err(msg))
-                        else Thread {
-                            reply(id, try {
-                                Pass.rpc(this, "unlock", JSONObject().put("password", master)); ok()
-                            } catch (e: Exception) {
-                                // мастер-пароль сменили на сервере — сохранённый больше не подходит
-                                if ((e.message ?: "").contains("парол", ignoreCase = true)) PassBio.forget(this)
-                                err(e.message)
-                            })
-                        }.start()
+                        else {
+                            val accepted = PocketExecutors.execute("password-bio-unlock") {
+                                reply(id, try {
+                                    Pass.rpc(this, "unlock", JSONObject().put("password", master)); ok()
+                                } catch (e: Exception) {
+                                    // мастер-пароль сменили на сервере — сохранённый больше не подходит
+                                    if ((e.message ?: "").contains("парол", ignoreCase = true)) PassBio.forget(this)
+                                    err(e.message)
+                                })
+                            }
+                            if (!accepted) reply(id, err("Приложение занято. Повторите попытку."))
+                        }
                     }
                 }
                 null

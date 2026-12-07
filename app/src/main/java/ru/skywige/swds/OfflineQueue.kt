@@ -17,7 +17,7 @@ object OfflineQueue {
     private fun dir(ctx: Context) = File(ctx.filesDir, "offline_files").also { it.mkdirs() }
 
     /** Ошибка «нет связи» (а не ответ сервера с ошибкой) — значит, стоит повторить позже. */
-    fun isOffline(e: Throwable?): Boolean = e is ApiException && e.status == 0 && !(e.message ?: "").contains("не привязан")
+    fun isOffline(e: Throwable?): Boolean = e is ApiException && e.transport && e.status == 0
 
     /** Сервер есть, но сейчас не может принять запись (модуль перезапускается, ошибка 5xx). */
     fun isServerTrouble(e: Throwable?): Boolean = e is ApiException && e.status >= 500

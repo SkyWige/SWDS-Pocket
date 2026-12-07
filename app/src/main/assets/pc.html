@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Компьютер · SWDS Pocket</title><link rel="stylesheet" href="app.css">
+<style>
+:root{--line:color-mix(in srgb,var(--text) 10%,transparent);--soft:color-mix(in srgb,var(--accent) 11%,var(--surface))}
+body{padding:0 0 22px}
+.hero{padding:23px 18px 22px;color:#fff;background:radial-gradient(circle at 90% 0%,rgba(96,165,250,.34),transparent 40%),linear-gradient(140deg,var(--topbar),color-mix(in srgb,var(--topbar) 74%,var(--accent)));border-radius:0 0 26px 26px}
+.hero h1{font-size:25px;margin:0;letter-spacing:-.03em}.hero p{font-size:13px;opacity:.72;margin:5px 0 0}
+.status{margin-top:16px;padding:12px 13px;border-radius:16px;background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.17)}
+.status-top{display:flex;align-items:center;gap:9px;font-weight:700}.dot{width:9px;height:9px;border-radius:50%;background:#94a3b8}.dot.online{background:#34d399}.dot.warning{background:#fbbf24}.dot.offline{background:#fb7185}
+.status small{display:block;margin:5px 0 0 18px;opacity:.72;font-size:11px;overflow-wrap:anywhere}
+.wrap{max-width:740px;margin:0 auto;padding:14px}
+.section{font-size:14px;font-weight:750;margin:18px 2px 9px;letter-spacing:-.01em}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.tile{display:flex;flex-direction:column;align-items:flex-start;gap:7px;text-align:left;min-height:112px;padding:14px;border:1px solid var(--line);border-radius:18px;background:var(--surface);color:var(--text);box-shadow:0 5px 20px rgba(15,23,42,.045);font:inherit}
+.tile:active{transform:scale(.975)}.tile .ic{width:37px;height:37px;border-radius:12px;background:var(--soft);display:grid;place-items:center;color:var(--accent);font-size:20px}
+.tile b{font-size:13px}.tile small{font-size:11px;color:var(--muted);line-height:1.35}
+.wide{grid-column:1/-1;min-height:84px;flex-direction:row;align-items:center}.wide .copy{flex:1;min-width:0}
+.note{padding:12px 13px;border:1px solid var(--line);background:var(--surface);border-radius:15px;color:var(--muted);font-size:12px;line-height:1.45}
+@media(min-width:560px){.grid{grid-template-columns:repeat(3,minmax(0,1fr))}.tile.wide{grid-column:span 2}}
+</style></head>
+<body>
+<header class="hero">
+  <h1>Мой компьютер</h1><p>Мобильный пульт управления SWDS</p>
+  <div class="status" role="status" aria-live="polite"><div class="status-top"><span id="dot" class="dot"></span><span id="state">Проверяем подключение…</span><button class="btn" style="margin-left:auto" onclick="refresh()">⟳</button></div><small id="server">Состояние сервера обновляется</small></div>
+</header>
+<main class="wrap">
+  <div class="section">Управление компьютером</div>
+  <div class="grid">
+    <button class="tile wide" onclick="go('/modules/mobile/remote')"><span class="ic">▣</span><span class="copy"><b>Удалённый пульт</b><small>Мышь, клавиатура, экран, громкость и управление Windows</small></span></button>
+    <button class="tile" onclick="go('/modules/remote_control/window')"><span class="ic">🖥</span><b>Устройства</b><small>Подключённые ПК, экраны и удалённые сеансы</small></button>
+    <button class="tile" onclick="go('/modules/virtualization/pocket')"><span class="ic">▦</span><b>Виртуальные машины</b><small>Состояние, запуск и консоли ВМ</small></button>
+    <button class="tile" onclick="go('/modules/media_manager/window')"><span class="ic">♫</span><b>Медиа</b><small>Плеер и воспроизведение на устройствах</small></button>
+    <button class="tile" onclick="go('/modules/mobile/window#files')"><span class="ic">📁</span><b>Общие файлы</b><small>Обмен файлами и буфером между ПК и телефоном</small></button>
+    <button class="tile" onclick="go('/modules/mobile/window#feed')"><span class="ic">🔔</span><b>Телефон</b><small>Уведомления и состояние мобильного устройства</small></button>
+  </div>
+  <div class="section">Инструменты SWDS</div>
+  <div class="grid">
+    <button class="tile" onclick="go('/ui/commands')"><span class="ic">⚡</span><b>Команды</b><small>Запуск доступных команд сервера</small></button>
+    <button class="tile" onclick="go('/ui/scheduler')"><span class="ic">⏱</span><b>Автоматизации</b><small>Сценарии и расписания SWDS</small></button>
+    <button class="tile" onclick="go('/modules/desktop_widgets/window')"><span class="ic">▧</span><b>Виджеты</b><small>Виджеты рабочего стола и их настройки</small></button>
+    <button class="tile" onclick="send()"><span class="ic">⇧</span><b>Отправить на ПК</b><small>Выбрать файлы или поделиться содержимым</small></button>
+  </div>
+  <div class="section">Принцип работы</div>
+  <div class="note">Pocket использует существующие страницы и API SWDS. Этот экран объединяет доступ к ним, не дублируя серверные механизмы и не требуя обновления SWDS Server.</div>
+</main>
+<script>
+(function(){
+ const b=window.SWDSPocket,$=id=>document.getElementById(id);
+ function theme(c){if(!c)return;for(const k of ['bg','surface','text','muted','accent','topbar'])if(c[k])document.documentElement.style.setProperty('--'+k,c[k]);document.documentElement.style.colorScheme=c.dark?'dark':'light';}
+ function status(c,d){const m={online:['Сервер доступен','online'],degraded:['Связь нестабильна','warning'],recovering:['Восстанавливаем связь','warning'],connecting:['Проверяем сервер…','warning'],offline:['Сервер недоступен','offline'],local:['Работает локальный режим','warning'],auth_error:['Проверьте привязку','offline'],trust_error:['Проверьте сертификат сервера','offline'],unpaired:['Телефон не привязан','offline']};const s=m[c?.phase]||['Состояние неизвестно',''];$('state').textContent=s[0];$('dot').className='dot '+s[1];const h=(d?.server||'').replace(/^https?:\/\//,'');$('server').textContent=h+(c?.latency_ms>0?' · '+c.latency_ms+' мс':'');}
+ function render(){if(!b)return;try{const d=JSON.parse(b.dashboard());theme(d.css);status(JSON.parse(b.connection()),d);}catch(e){$('state').textContent='Не удалось получить состояние';}}
+ window.go=p=>b?.openModule(p);window.send=()=>b?.sendFiles();window.refresh=()=>{b?.retryConnection();render();};
+ render();setInterval(render,5000);
+})();
+</script></body></html>

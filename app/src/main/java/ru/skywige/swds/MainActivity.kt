@@ -3,6 +3,7 @@ package ru.skywige.swds
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -46,8 +47,8 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Главный экран: SWDS в WebView (все модули, темы, ассистент) + нижняя навигация.
- * Вход — по токену устройства: /modules/mobile/api/web_login ставит сессию и открывает нужную страницу.
+ * Главный экран Pocket — локальные панели и WebView для существующих серверных модулей.
+ * Вход в SWDS — по токену устройства через /modules/mobile/api/web_login.
  */
 class MainActivity : Activity() {
     private lateinit var web: WebView
@@ -59,6 +60,11 @@ class MainActivity : Activity() {
     private var pendingPermission: PermissionRequest? = null
     private var loggedIn = false
     private var lastError = 0L
+    private lateinit var connectionBanner: TextView
+    private var connectionSubscription: AutoCloseable? = null
+    private var hasRemoteContent = false
+    private var returnAfterReconnect = false
+    private var lastRemotePath = "/"
     private var fsView: View? = null                               // видео во весь экран (Fullscreen API страницы)
     private var fsCallback: WebChromeClient.CustomViewCallback? = null
     private var pageImmersive = false                              // страница открыла свой видеоплеер на весь экран
@@ -66,10 +72,10 @@ class MainActivity : Activity() {
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
     private val TABS = listOf(
-        Triple("☀️", "Сегодня", "/"),
-        Triple("🎛", "Пульт", "/modules/mobile/remote"),
-        Triple("🎬", "Медиа", "/modules/media_manager/window"),
-        Triple("📂", "Файлы", "/modules/mobile/window#files"),
+        Triple("⌂", "Главная", "/"),
+        Triple("▣", "ПК", "#pc"),
+        Triple("▤", "Файлы", "#transfers"),
+        Triple("◷", "Активность", "#activity"),
         Triple("☰", "Ещё", "")
     )
 
@@ -90,7 +96,24 @@ class MainActivity : Activity() {
         web = WebView(this)
         bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; visibility = View.GONE }
         frame.addView(web, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        frame.addView(bar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3)))
+        frame.addView(bar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3), Gravity.TOP))
+        connectionBanner = TextView(this).apply {
+            visibility = View.GONE
+            textSize = 12f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            maxLines = 2
+            elevation = dp(8).toFloat()
+            setOnClickListener {
+                if (ConnectionManager.snapshot().phase in setOf(ConnectionPhase.AUTH_ERROR, ConnectionPhase.TRUST_ERROR, ConnectionPhase.UNPAIRED))
+                    startActivity(Intent(this@MainActivity, SettingsActivity::class.java).putExtra("section", "link"))
+                else ConnectionManager.retryNow()
+            }
+            contentDescription = "Состояние подключения. Нажмите для повтора проверки."
+        }
+        frame.addView(connectionBanner, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP).apply {
+            leftMargin = dp(10); rightMargin = dp(10); topMargin = dp(8)
+        })
         root.addView(frame, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         nav = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         root.addView(nav, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(64)))
@@ -119,6 +142,8 @@ class MainActivity : Activity() {
 
         Events.onTheme = { applyTheme(); if (loggedIn) web.reload() }
         current = java.lang.ref.WeakReference(this)
+        ConnectionManager.start(this)
+        connectionSubscription = ConnectionManager.observe { state -> main.post { if (!isFinishing) renderConnection(state) } }
         askNotificationPermission()
         if (intent?.getBooleanExtra("offline", false) == true) showOffline() else open(pathFrom(intent) ?: "/")
         PushService.start(this)
@@ -135,15 +160,25 @@ class MainActivity : Activity() {
         pathFrom(intent)?.let { open(it) }
     }
 
+    override fun onStart() {
+        super.onStart()
+        ConnectionManager.start(this)
+    }
+
+    override fun onStop() {
+        ConnectionManager.stop()
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
         visible = true
         if (!Prefs(this).paired) { startActivity(Intent(this, PairActivity::class.java)); finish(); return }
         val app = applicationContext
         TrackService.start(this)                                    // «Записывать маршруты» — запуск, пока приложение на экране
-        Thread {
+        PocketExecutors.execute("resume-refresh") {
             runCatching { Bridge.hello(this) }
-            main.post { applyTheme() }
+            main.post { if (!isFinishing) applyTheme() }
             // приложение на экране — Health Connect разрешает читать и без «фонового» разрешения
             val p = Prefs(app)
             if (p.healthEnabled && System.currentTimeMillis() - p.healthLastSync > 20 * 60_000L) {
@@ -157,9 +192,10 @@ class MainActivity : Activity() {
                 val last = LocalStore.get(app).meta("last_sync")?.toLongOrNull() ?: 0
                 if (System.currentTimeMillis() / 1000 - last > 300) runCatching { SubSync.sync(app) }
             }
-        }.start()
+        }
         PushService.start(this)
         syncFoldersIfStale()
+        ConnectionManager.retryNow()
     }
 
     /** Открыли приложение — подтянуть изменения папок «в обе стороны», если давно не синхронизировались. */
@@ -181,6 +217,8 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         if (Events.onTheme != null) Events.onTheme = null
+        connectionSubscription?.close(); connectionSubscription = null
+        ConnectionManager.stop()
         removeFullscreenView()
         if (current?.get() === this) { current = null; MediaHub.clearLocal(this) }
         if (::web.isInitialized) runCatching { web.destroy() }
@@ -292,12 +330,114 @@ class MainActivity : Activity() {
 
     private fun base() = Prefs(this).let { it.activeServer.ifEmpty { it.servers.firstOrNull() ?: "" } }
 
-    /** Открыть страницу SWDS (через вход по токену, если сессии ещё нет). */
+    /** Главная Pocket локальная: серверные модули открываются по существующим маршрутам SWDS. */
     fun open(path: String) {
+        when (path) {
+            "/", "#home" -> { showHomeDashboard(); return }
+            "#activity" -> { showActivityPage(); return }
+            "#transfers" -> { showTransfersPage(); return }
+            "#pc" -> { showPcPage(); return }
+        }
+        openServer(path)
+    }
+
+    private fun openServer(path: String) {
         val b = base()
         if (b.isEmpty()) return
+        lastRemotePath = path
+        if (path.startsWith("/") && path != "/") Prefs(this).rememberModule(path)
+        returnAfterReconnect = false
+        hasRemoteContent = hasRemoteContent || (web.url?.let { isOurs(it) } == true)
         if (path.startsWith("http://") || path.startsWith("https://")) { web.loadUrl(path); return }
         if (!loggedIn) login(path) else web.loadUrl(b + path)
+    }
+
+    private fun showHomeDashboard() {
+        returnAfterReconnect = false
+        loggedIn = false
+        web.loadUrl("file:///android_asset/home.html")
+        highlight(web.url)
+    }
+
+    private fun showActivityPage() {
+        returnAfterReconnect = false
+        loggedIn = false
+        web.loadUrl("file:///android_asset/activity.html")
+        highlight(web.url)
+    }
+
+    private fun showPcPage() {
+        returnAfterReconnect = false
+        loggedIn = false
+        web.loadUrl("file:///android_asset/pc.html")
+        highlight(web.url)
+    }
+
+    private fun showTransfersPage() {
+        returnAfterReconnect = false
+        loggedIn = false
+        web.loadUrl("file:///android_asset/transfers.html")
+        highlight(web.url)
+    }
+
+    private fun renderConnection(state: ConnectionSnapshot) {
+        if (!::connectionBanner.isInitialized) return
+        val pal = Theme.palette(this)
+        val text: String
+        val bg: Int
+        val fg: Int
+        when (state.phase) {
+            ConnectionPhase.ONLINE -> {
+                connectionBanner.visibility = View.GONE
+                if (returnAfterReconnect) {
+                    returnAfterReconnect = false
+                    openServer(lastRemotePath)
+                }
+                return
+            }
+            ConnectionPhase.UNKNOWN, ConnectionPhase.CONNECTING -> {
+                connectionBanner.visibility = View.GONE
+                return
+            }
+            ConnectionPhase.DEGRADED, ConnectionPhase.RECOVERING -> {
+                text = if (state.phase == ConnectionPhase.RECOVERING) "◌ Восстанавливаем связь с SWDS · нажмите для проверки"
+                    else "◌ Связь нестабильна · ${state.detail.ifEmpty { "проверяем сервер" }}"
+                bg = if (pal.dark) 0xFF493817.toInt() else 0xFFFFF2D6.toInt()
+                fg = if (pal.dark) 0xFFFFD58A.toInt() else 0xFF7A4B00.toInt()
+            }
+            ConnectionPhase.OFFLINE -> {
+                text = "Нет связи с сервером · повторяем подключение · нажмите для повтора"
+                bg = if (pal.dark) 0xFF49272B.toInt() else 0xFFFFE7E9.toInt()
+                fg = if (pal.dark) 0xFFFFA8B0.toInt() else 0xFF9B1C2B.toInt()
+            }
+            ConnectionPhase.LOCAL -> {
+                text = "Локальный режим · изменения сохраняются на телефоне · сервер недоступен"
+                bg = if (pal.dark) 0xFF263B50.toInt() else 0xFFE5F2FF.toInt()
+                fg = if (pal.dark) 0xFFB8DBFF.toInt() else 0xFF164C78.toInt()
+            }
+            ConnectionPhase.AUTH_ERROR -> {
+                text = "Сервер доступен, но отклонил авторизацию · проверьте привязку"
+                bg = if (pal.dark) 0xFF49272B.toInt() else 0xFFFFE7E9.toInt()
+                fg = if (pal.dark) 0xFFFFA8B0.toInt() else 0xFF9B1C2B.toInt()
+            }
+            ConnectionPhase.TRUST_ERROR -> {
+                text = "Не совпадает сертификат сервера · проверьте SWDS в настройках"
+                bg = if (pal.dark) 0xFF49272B.toInt() else 0xFFFFE7E9.toInt()
+                fg = if (pal.dark) 0xFFFFA8B0.toInt() else 0xFF9B1C2B.toInt()
+            }
+            ConnectionPhase.UNPAIRED -> {
+                text = "Телефон не привязан к SWDS"
+                bg = pal.surface; fg = pal.text
+            }
+        }
+        connectionBanner.text = text
+        connectionBanner.setTextColor(fg)
+        connectionBanner.background = GradientDrawable().apply {
+            cornerRadius = dp(14).toFloat(); setColor(bg)
+            setStroke(dp(1), (fg and 0x00FFFFFF) or 0x22000000)
+        }
+        connectionBanner.visibility = View.VISIBLE
+        connectionBanner.contentDescription = "$text. Нажмите, чтобы повторить проверку."
     }
 
     private fun login(next: String) {
@@ -308,8 +448,8 @@ class MainActivity : Activity() {
     }
 
     private fun isOurs(url: String): Boolean {
-        val host = Uri.parse(url).host ?: return false
-        return Prefs(this).servers.any { Uri.parse(it).host == host }
+        val host = Uri.parse(url).host?.lowercase() ?: return false
+        return Prefs(this).servers.any { Uri.parse(it).host?.lowercase() == host }
     }
 
     // ───────── навигация ─────────
@@ -323,7 +463,8 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER; textSize = 11f
                 setLineSpacing(dp(1).toFloat(), 1f)
                 setOnClickListener {
-                    if (path.isEmpty()) more(this) else {
+                    performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK)
+                    if (path.isEmpty()) more(this) else if (path == "#activity") openTarget(path) else {
                         val cur = web.url ?: ""
                         if (cur.startsWith(base() + path.substringBefore('#')) && path != "/") web.reload() else open(path)
                     }
@@ -336,11 +477,18 @@ class MainActivity : Activity() {
 
     private fun highlight(url: String?) {
         val pal = Theme.palette(this)
+        val local = url.orEmpty()
         val path = url?.let { u -> val b = base(); if (u.startsWith(b)) u.substring(b.length) else "" } ?: ""
-        var best: TextView? = null
+        var best: TextView? = when {
+            local.endsWith("/home.html") -> tabs.firstOrNull()?.first
+            local.endsWith("/pc.html") -> tabs.getOrNull(1)?.first
+            local.endsWith("/activity.html") -> tabs.getOrNull(3)?.first
+            local.endsWith("/transfers.html") -> tabs.getOrNull(2)?.first
+            else -> null
+        }
         var bestLen = -1
-        for ((t, p) in tabs) {
-            if (p.isEmpty()) continue
+        if (best == null) for ((t, p) in tabs) {
+            if (p.isEmpty() || p.startsWith("#")) continue
             val pp = p.substringBefore('#')
             val hit = if (pp == "/") path == "/" || path.isEmpty() || path.startsWith("/?") else path.startsWith(pp) &&
                     (p.indexOf('#') < 0 || path.contains(p.substringAfter('#')))
@@ -421,21 +569,36 @@ class MainActivity : Activity() {
         list.addView(View(this).apply {
             background = GradientDrawable().apply { setColor((pal.muted and 0x00FFFFFF) or 0x55000000); cornerRadius = dp(3).toFloat() }
         }, LinearLayout.LayoutParams(dp(40), dp(5)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(6) })
+        val search = android.widget.EditText(this).apply {
+            hint = "Найти модуль или действие…"; textSize = 14f; singleLine = true
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            setTextColor(pal.text); setHintTextColor(pal.muted)
+            background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(pal.bg); setStroke(dp(1), (pal.muted and 0x00FFFFFF) or 0x33000000) }
+        }
+        list.addView(search, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)).apply { bottomMargin = dp(4) })
+        list.addView(TextView(this).apply {
+            text = "Долгое нажатие на модуль добавляет его в избранное"
+            textSize = 11f; setTextColor(pal.muted); setPadding(dp(4), dp(4), dp(4), dp(4))
+        })
+        val searchableSections = ArrayList<Triple<TextView, android.widget.GridLayout, List<View>>>()
         fun mix(a: Int, b: Int, t: Float): Int = Color.rgb(
             (Color.red(a) + (Color.red(b) - Color.red(a)) * t).toInt(),
             (Color.green(a) + (Color.green(b) - Color.green(a)) * t).toInt(),
             (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * t).toInt())
         for ((title, items) in groups) {
-            list.addView(TextView(this).apply {
+            val header = TextView(this).apply {
                 text = title.uppercase(); textSize = 11f; letterSpacing = 0.08f
                 setTextColor(pal.muted); setTypeface(null, Typeface.BOLD)
                 setPadding(dp(6), dp(14), dp(6), dp(8))
-            })
+            }
+            list.addView(header)
             val grid = android.widget.GridLayout(this).apply { columnCount = cols; useDefaultMargins = false }
+            val sectionTiles = ArrayList<View>()
             for (t in items) {
                 val tile = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
                     setPadding(dp(4), dp(10), dp(4), dp(8))
+                    tag = t.title
                     background = android.graphics.drawable.RippleDrawable(
                         android.content.res.ColorStateList.valueOf((t.color and 0x00FFFFFF) or 0x44000000),
                         GradientDrawable().apply {
@@ -443,9 +606,20 @@ class MainActivity : Activity() {
                             setColor(mix(pal.surface, t.color, if (pal.dark) 0.16f else 0.09f))
                             setStroke(1, (t.color and 0x00FFFFFF) or (if (pal.dark) 0x30000000 else 0x22000000))
                         }, null)
-                    setOnClickListener { dlg.dismiss(); openTarget(t.target) }
+                    setOnClickListener { performHapticFeedback(android.view.HapticFeedbackConstants.CONTEXT_CLICK); dlg.dismiss(); openTarget(t.target) }
+                    setOnLongClickListener {
+                        if (t.target.startsWith("/")) {
+                            val p = Prefs(this@MainActivity)
+                            val fav = p.favoriteModules.toMutableList()
+                            if (t.target in fav) fav.remove(t.target) else if (fav.size < 24) fav.add(t.target)
+                            p.favoriteModules = fav
+                            Events.toast(this@MainActivity, if (t.target in fav) "★ Добавлено в избранное" else "Убрано из избранного")
+                        } else Events.toast(this@MainActivity, "В избранное можно добавить серверные модули")
+                        true
+                    }
                     contentDescription = t.title
                 }
+                sectionTiles.add(tile)
                 tile.addView(TextView(this).apply {
                     text = t.icon; textSize = 25f; gravity = Gravity.CENTER
                 })
@@ -463,7 +637,25 @@ class MainActivity : Activity() {
                 grid.addView(tile, lp)
             }
             list.addView(grid, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            searchableSections.add(Triple(header, grid, sectionTiles))
         }
+        search.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                val q = s?.toString()?.trim()?.lowercase().orEmpty()
+                for ((header, grid, tiles) in searchableSections) {
+                    var visible = 0
+                    for (tile in tiles) {
+                        val show = q.isEmpty() || (tile.tag as? String)?.lowercase()?.contains(q) == true
+                        tile.visibility = if (show) View.VISIBLE else View.GONE
+                        if (show) visible++
+                    }
+                    header.visibility = if (visible > 0) View.VISIBLE else View.GONE
+                    grid.visibility = if (visible > 0) View.VISIBLE else View.GONE
+                }
+            }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
         val sheet = android.widget.ScrollView(this).apply {
             addView(list)
             background = GradientDrawable().apply {
@@ -485,6 +677,11 @@ class MainActivity : Activity() {
 
     private fun openTarget(target: String) {
         when (target) {
+            "#home" -> showHomeDashboard()
+            "#activity" -> showActivityPage()
+            "#transfers" -> showTransfersPage()
+            "#pc" -> showPcPage()
+            "#server-home" -> openServer("/")
             "#settings" -> startActivity(Intent(this, SettingsActivity::class.java))
             "#sync" -> startActivity(Intent(this, SettingsActivity::class.java).putExtra("section", "sync"))
             "#reload" -> web.reload()
@@ -569,18 +766,34 @@ class MainActivity : Activity() {
         override fun onPageFinished(view: WebView, url: String?) {
             bar.visibility = View.GONE
             highlight(url)
+            if (url != null && isOurs(url)) {
+                hasRemoteContent = true
+                returnAfterReconnect = false
+            }
             CookieManager.getInstance().flush()
         }
 
         override fun onReceivedError(view: WebView, req: WebResourceRequest, error: WebResourceError) {
-            if (!req.isForMainFrame) return
-            offline(error.description?.toString() ?: "Нет связи")
+            if (!req.isForMainFrame || !isOurs(req.url.toString())) return
+            val networkFailure = error.errorCode in setOf(
+                android.webkit.WebViewClient.ERROR_HOST_LOOKUP,
+                android.webkit.WebViewClient.ERROR_CONNECT,
+                android.webkit.WebViewClient.ERROR_TIMEOUT,
+                android.webkit.WebViewClient.ERROR_IO,
+                android.webkit.WebViewClient.ERROR_FAILED_SSL_HANDSHAKE,
+                android.webkit.WebViewClient.ERROR_UNKNOWN
+            )
+            if (networkFailure) offline(error.description?.toString() ?: "Сервер временно недоступен")
         }
 
         @SuppressLint("WebViewClientOnReceivedSslError")
         override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
-            // самоподписанный сертификат домашнего SWDS — только для адресов, к которым привязан телефон
-            if (isOurs(error.url)) handler.proceed() else handler.cancel()
+            // Доверяем только закреплённому сертификату своего сервера. При первой привязке — TOFU.
+            if (ServerTrust.trustWebViewCertificate(this@MainActivity, error.url, error.certificate)) handler.proceed()
+            else {
+                handler.cancel()
+                ConnectionManager.mainFrameFailed(this@MainActivity, "Сертификат сервера изменился или не подтверждён")
+            }
         }
     }
 
@@ -595,30 +808,41 @@ class MainActivity : Activity() {
     }
 
     fun showOffline() {
+        returnAfterReconnect = false
         if (subOffline()) return
         loggedIn = false
         web.loadUrl("file:///android_asset/offline.html#manual")
-        Thread { runCatching { OfflineData.maybeFetch(applicationContext, 60_000L) }; main.post { web.evaluateJavascript("window.onBundle && onBundle()", null) } }.start()
+        PocketExecutors.execute("offline-cache-refresh") {
+            runCatching { OfflineData.maybeFetch(applicationContext, 60_000L) }
+            main.post { if (!isFinishing) web.evaluateJavascript("window.onBundle && onBundle()", null) }
+        }
     }
 
     private fun offline(reason: String) {
-        if (System.currentTimeMillis() - lastError < 1500) return
-        lastError = System.currentTimeMillis()
-        loggedIn = false
-        if (!subOffline()) web.loadUrl("file:///android_asset/offline.html#" + Uri.encode(reason))
-        // в фоне: перебрать адреса сервера (дом ↔ интернет) и вернуться, когда найдётся рабочий
-        Thread {
-            for (i in 0 until 3) {
-                if (runCatching { Bridge.hello(this) }.isSuccess) {
-                    main.post { val u = web.url ?: ""; if (u.startsWith("file:") || u.startsWith("http://127.0.0.1:")) open("/") }
-                    return@Thread
-                }
-                Thread.sleep(4000)
-            }
-        }.start()
+        val now = System.currentTimeMillis()
+        if (now - lastError < 1200) return
+        lastError = now
+        returnAfterReconnect = true
+        ConnectionManager.mainFrameFailed(this, reason)
+        // Уже открытая страница остаётся на экране. Локальный экран нужен только при первом неудачном входе.
+        if (!hasRemoteContent && !(web.url ?: "").startsWith("file:///android_asset/")) {
+            loggedIn = false
+            if (!subOffline()) web.loadUrl("file:///android_asset/offline.html#connection")
+            else LocalServer.start(this)
+        }
     }
 
     inner class Chrome : WebChromeClient() {
+        override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: android.webkit.JsResult): Boolean {
+            AlertDialog.Builder(this@MainActivity)
+                .setMessage(message ?: "Подтвердить действие?")
+                .setPositiveButton("Продолжить") { _, _ -> result.confirm() }
+                .setNegativeButton("Отмена") { _, _ -> result.cancel() }
+                .setOnCancelListener { result.cancel() }
+                .show()
+            return true
+        }
+
         // Без этой пары WebView считает, что приложение не умеет полный экран: requestFullscreen() на странице не срабатывает.
         override fun onShowCustomView(view: View, callback: CustomViewCallback) {
             if (fsView != null) { callback.onCustomViewHidden(); return }
@@ -697,24 +921,20 @@ class MainActivity : Activity() {
         val name = URLUtil.guessFileName(url, cd, mime)
         Events.toast(this, "⬇ $name")
         val app = applicationContext
-        Thread {
+        PocketExecutors.execute("download-$name") {
+            var conn: HttpURLConnection? = null
             try {
-                val conn = URL(url).openConnection() as HttpURLConnection
+                conn = URL(url).openConnection() as HttpURLConnection
+                conn.connectTimeout = 15000; conn.readTimeout = 300000; conn.useCaches = false
                 CookieManager.getInstance().getCookie(url)?.let { conn.setRequestProperty("Cookie", it) }
-                if (isOurs(url)) conn.setRequestProperty("Authorization", "Bearer " + Prefs(app).token)
-                ua?.let { conn.setRequestProperty("User-Agent", it) }
-                if (conn is javax.net.ssl.HttpsURLConnection && isOurs(url)) {
-                    // тот же самоподписанный сертификат, что и в WebView
-                    val tm = arrayOf<javax.net.ssl.TrustManager>(object : javax.net.ssl.X509TrustManager {
-                        override fun checkClientTrusted(c: Array<out java.security.cert.X509Certificate>?, a: String?) {}
-                        override fun checkServerTrusted(c: Array<out java.security.cert.X509Certificate>?, a: String?) {}
-                        override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
-                    })
-                    val sc = javax.net.ssl.SSLContext.getInstance("TLS"); sc.init(null, tm, java.security.SecureRandom())
-                    conn.sslSocketFactory = sc.socketFactory
-                    conn.hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
+                if (isOurs(url)) {
+                    conn.setRequestProperty("Authorization", "Bearer " + Prefs(app).token)
+                    if (conn is javax.net.ssl.HttpsURLConnection) ServerTrust.configure(app, url, conn, allowFirstUse = true)
                 }
-                if (conn.responseCode >= 400) throw ApiException("Ошибка ${conn.responseCode}")
+                ua?.let { conn.setRequestProperty("User-Agent", it) }
+                val code = conn.responseCode
+                if (code >= 400) throw ApiException("Ошибка $code", code)
+                if (isOurs(url)) ServerTrust.pinIfMissing(app, url, conn)
                 val type = mime ?: conn.contentType ?: Files.mimeOf(name)
                 val uri = conn.inputStream.use { Files.saveToDownloads(app, name, type, it, if (len > 0) len else conn.contentLengthLong) { d, t ->
                     Notifier.progress(app, Notifier.ID_DOWNLOAD, "⬇ $name", Files.human(d) + " из " + Files.human(t), d, t)
@@ -726,25 +946,148 @@ class MainActivity : Activity() {
             } catch (e: Exception) {
                 Notifier.cancel(app, Notifier.ID_DOWNLOAD)
                 Events.toast(app, "⚠ Не скачалось: ${e.message}")
-            }
-        }.start()
+            } finally { runCatching { conn?.disconnect() } }
+        }
+    }
+
+    private fun dashboardJson(): org.json.JSONObject {
+        val p = Prefs(this)
+        val today = runCatching { org.json.JSONObject(p.todayCache) }.getOrDefault(org.json.JSONObject())
+        val catalog = org.json.JSONArray()
+        // Каталог повторяет существующие серверные маршруты из меню «Ещё».
+        // Локальные экраны (#library, #passwords и т. п.) остаются в самом приложении.
+        val modules = listOf(
+            Triple("🎛", "Пульт ПК", "/modules/mobile/remote"),
+            Triple("🖥", "Устройства", "/modules/remote_control/window"),
+            Triple("💻", "Виртуальные машины", "/modules/virtualization/pocket"),
+            Triple("📲", "Уведомления телефона", "/modules/mobile/window#feed"),
+            Triple("📱", "Общая папка", "/modules/mobile/window"),
+            Triple("🎮", "Игры SWDS", "/modules/games/window"),
+            Triple("▶️", "Ролики и каналы", "/modules/media_manager/window#/tube"),
+            Triple("✉️", "Почта", "/modules/mail/window"),
+            Triple("🛒", "Покупки", "/modules/shopping/window"),
+            Triple("🏠", "Умный дом", "/modules/smart_home/window"),
+            Triple("⌚", "Браслет", "/modules/bracelet/window"),
+            Triple("✅", "Задачи", "/modules/tasks/window"),
+            Triple("📝", "Заметки", "/modules/notes_manager/window"),
+            Triple("📅", "Календарь", "/modules/calendar/window"),
+            Triple("💳", "Кошелёк", "/modules/wallet/window"),
+            Triple("🌦", "Погода", "/modules/weather/window"),
+            Triple("🗺", "Геолокация", "/modules/geolocation/window"),
+            Triple("🛣", "Передвижения", "/modules/travels/window"),
+            Triple("🔔", "Уведомления", "/modules/notifications/window"),
+            Triple("⚡", "Команды", "/ui/commands"),
+            Triple("🤖", "Автоматизации", "/ui/scheduler"),
+            Triple("🧱", "Виджеты", "/modules/desktop_widgets/window"),
+            Triple("🎨", "Темы", "/modules/theme_manager/window"),
+            Triple("💽", "Хранилище", "/ui/storage"),
+            Triple("🧩", "Все модули", "/ui/modules")
+        )
+        modules.forEach { (icon, title, path) -> catalog.put(org.json.JSONObject().put("icon", icon).put("title", title).put("path", path)) }
+        return org.json.JSONObject()
+            .put("css", Theme.cssVars(this))
+            .put("server_name", p.serverName).put("server", p.activeServer)
+            .put("device_name", p.deviceName).put("version", BuildConfig.VERSION_NAME)
+            .put("connection", ConnectionManager.snapshot().json())
+            .put("today", today).put("quick", p.quickCache())
+            .put("catalog", catalog).put("favorites", org.json.JSONArray(p.favoriteModules))
+            .put("recent", org.json.JSONArray(p.recentModules))
+            .put("activity", ActivityLog.list(this, 8))
+            .put("pending", OfflineQueue.count(this)).put("feed_pending", FeedStore.pendingCount(this))
+            .put("geo_pending", OfflineQueue.geoCount(this)).put("sync_rules", p.syncRules.length())
+            .put("sub_enabled", p.subEnabled).put("last_stream_ok", p.lastStreamOk)
     }
 
     /** window.SWDSPocket — для страниц SWDS и offline.html. */
     inner class PageBridge {
         @JavascriptInterface fun isApp(): Boolean = true
+        @JavascriptInterface fun dashboard(): String = dashboardJson().toString()
+        @JavascriptInterface fun connection(): String = ConnectionManager.snapshot().json().toString()
+        @JavascriptInterface fun retryConnection() = ConnectionManager.retryNow()
+        @JavascriptInterface fun openModule(path: String) = main.post {
+            if (path.startsWith("/") && !path.startsWith("//")) open(path)
+        }
+        @JavascriptInterface fun openServerHome() = main.post { openServer("/") }
+        @JavascriptInterface fun openActivity() = main.post { showActivityPage() }
+        @JavascriptInterface fun openPc() = main.post { showPcPage() }
+        @JavascriptInterface fun openHome() = main.post { showHomeDashboard() }
+        @JavascriptInterface fun toggleFavorite(path: String): Boolean {
+            if (!path.startsWith("/") || path.startsWith("//")) return false
+            val p = Prefs(this@MainActivity)
+            val next = p.favoriteModules.toMutableList()
+            if (path in next) next.remove(path) else if (next.size < 24) next.add(path) else return false
+            p.favoriteModules = next
+            return true
+        }
+        @JavascriptInterface fun activity(): String = ActivityLog.list(this@MainActivity, 120).toString()
+        @JavascriptInterface fun clearActivity() = ActivityLog.clear(this@MainActivity)
+        @JavascriptInterface fun transfers(): String {
+            val p = Prefs(this@MainActivity)
+            val queue = org.json.JSONArray()
+            OfflineQueue.items(this@MainActivity).takeLast(100).asReversed().forEach { item ->
+                queue.put(org.json.JSONObject().put("type", item.optString("type"))
+                    .put("title", item.optString("title", "Операция без названия").take(120))
+                    .put("queued", item.optLong("queued", 0)))
+            }
+            val rules = org.json.JSONArray()
+            for (i in 0 until p.syncRules.length()) {
+                val r = p.syncRules.optJSONObject(i) ?: continue
+                rules.put(org.json.JSONObject().put("id", r.optString("id"))
+                    .put("name", r.optString("name", "Папка"))
+                    .put("enabled", r.optBoolean("enabled", true))
+                    .put("mode", r.optString("mode", FolderSync.UPLOAD))
+                    .put("last_sync", r.optLong("last_sync", 0)))
+            }
+            return org.json.JSONObject().put("queue", queue).put("pending", OfflineQueue.count(this@MainActivity))
+                .put("feed", FeedStore.pendingCount(this@MainActivity)).put("geo", OfflineQueue.geoCount(this@MainActivity))
+                .put("rules", rules).put("sub_enabled", p.subEnabled).put("last_stream_ok", p.lastStreamOk).toString()
+        }
+        @JavascriptInterface fun flushTransfers() = SyncWorker.now(this@MainActivity, "all", manual = true)
+        @JavascriptInterface fun openServerFiles() = main.post { openServer("/modules/mobile/window#files") }
+        @JavascriptInterface fun syncNow(what: String) = SyncWorker.now(this@MainActivity, what.ifEmpty { "all" }, manual = true)
+        @JavascriptInterface fun performQuick(index: Int) = main.post {
+            val q = Prefs(this@MainActivity).quickCache().optJSONObject(index) ?: return@post
+            val action = if (q.optString("input").isNotEmpty()) JSONObject().put("input", JSONObject()
+                .put("command", q.optString("command")).put("arg", q.optString("input"))
+                .put("args", q.optJSONObject("args") ?: JSONObject()).put("placeholder", q.optString("placeholder"))
+                .put("title", q.optString("title")))
+            else JSONObject().put("command", q.optString("command")).put("args", q.optJSONObject("args") ?: JSONObject())
+            Actions.perform(this@MainActivity, action)
+        }
+        @JavascriptInterface fun refreshDashboard() {
+            PocketExecutors.execute("dashboard-refresh") {
+                runCatching { Bridge.hello(applicationContext) }
+                runCatching {
+                    val today = Api.get(applicationContext, "/modules/mobile/api/widget/today", 20000)
+                    Prefs(applicationContext).todayCache = today.put("fetched", System.currentTimeMillis()).toString()
+                }
+                val data = org.json.JSONObject.quote(dashboardJson().toString())
+                main.post {
+                    if (!isFinishing && (web.url ?: "").endsWith("home.html"))
+                        web.evaluateJavascript("window.SWDSHome && window.SWDSHome.render(JSON.parse($data))", null)
+                }
+            }
+        }
         @JavascriptInterface fun mediaSave(json: String) = MediaOffline.save(this@MainActivity, json)
         @JavascriptInterface fun mediaAutoSave(json: String) { if (Prefs(this@MainActivity).mediaAutoCache) MediaOffline.save(this@MainActivity, json, auto = true) }
         @JavascriptInterface fun mediaCached(): String = MediaOffline.cachedIds(this@MainActivity)
         @JavascriptInterface fun mediaRemove(id: Long) = MediaOffline.remove(this@MainActivity, id)
         @JavascriptInterface fun openOffline() = main.post { showOffline() }
-        @JavascriptInterface fun openOnline() = main.post { open("/") }
+        @JavascriptInterface fun openOnline() = main.post { openServer("/") }
         @JavascriptInterface fun version(): String = BuildConfig.VERSION_NAME
         @JavascriptInterface fun openSettings() = main.post { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
+        @JavascriptInterface fun openSettingsSection(section: String) = main.post {
+            startActivity(Intent(this@MainActivity, SettingsActivity::class.java).putExtra("section", section))
+        }
         @JavascriptInterface fun sendFiles() = main.post {
             startActivity(Intent(this@MainActivity, ShareActivity::class.java).setAction(ShareActivity.A_PICK))
         }
-        @JavascriptInterface fun retry() = main.post { loggedIn = false; open("/") }
+        @JavascriptInterface fun retry() = main.post {
+            returnAfterReconnect = true
+            ConnectionManager.retryNow()
+            loggedIn = false
+            openServer(lastRemotePath)
+        }
         /** Офлайн-экран и страницы SWDS: открыть книги, скачанные в телефон. */
         @JavascriptInterface fun openLibrary() = main.post { startActivity(Intent(this@MainActivity, LibraryActivity::class.java)) }
         @JavascriptInterface fun toast(text: String) = Events.toast(this@MainActivity, text)
@@ -789,10 +1132,10 @@ class MainActivity : Activity() {
         }
         @JavascriptInterface fun refreshBundle() {
             val app = applicationContext
-            Thread {
+            PocketExecutors.execute("bundle-refresh") {
                 val ok = runCatching { OfflineQueue.flush(app); OfflineData.fetch(app) }.getOrDefault(false)
                 main.post { if (!isFinishing) web.evaluateJavascript("window.onBundle && onBundle($ok)", null) }
-            }.start()
+            }
         }
         @JavascriptInterface fun syncHealth() = SyncWorker.now(this@MainActivity, "health", manual = true)
         @JavascriptInterface fun openPath(path: String) = main.post { loggedIn = false; open(path) }
