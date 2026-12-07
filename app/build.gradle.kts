@@ -5,22 +5,36 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// Для обновления установленной версии требуется исходный приватный keystore. Тестовый ключ включается только явно.
+// Подпись:
+// 1) Если передан приватный keystore и пароль, используем их.
+// 2) Иначе используем ci-fallback.jks, как это было в SWDS-Pocket 1.12.46.
+// Запасной ключ позволяет собирать APK без GitHub Secrets, но подходит для обновления
+// только тех установок, которые ранее были подписаны этим же ci-fallback.jks.
 val releaseJks = file(System.getenv("SWDS_KEYSTORE_PATH") ?: "release.jks")
 val signPassword: String = System.getenv("SIGNING_PASSWORD") ?: ""
 val signingKeyPassword: String = System.getenv("SWDS_KEY_PASSWORD") ?: signPassword
 val signingKeyAlias: String = System.getenv("SWDS_KEY_ALIAS") ?: "swds"
 val useRelease = releaseJks.exists() && signPassword.isNotEmpty()
-val allowTestKey = System.getenv("SWDS_ALLOW_TEST_KEY") == "true"
-if (!useRelease && !allowTestKey) {
+val fallbackJks = file("ci-fallback.jks")
+
+if (!useRelease && !fallbackJks.exists()) {
     throw GradleException(
-        "Для безопасного обновления нужен исходный приватный keystore приложения. " +
-        "Положите его в app/release.jks и задайте SIGNING_PASSWORD. " +
-        "Тестовый ключ разрешается только явно через SWDS_ALLOW_TEST_KEY=true."
+        "Не найден ключ подписи: ни приватный release keystore, ни app/ci-fallback.jks. " +
+        "Восстановите ci-fallback.jks из исходного репозитория."
     )
 }
-val ver = Properties().apply { file("../version.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) } }
-val buildNumber = (System.getenv("SWDS_VERSION_CODE") ?: "47").toInt()
+if (!useRelease) {
+    println("WARNING: SIGNING_KEYSTORE_B64/SIGNING_PASSWORD не заданы. APK будет подписан публичным ci-fallback.jks.")
+}
+
+val ver = Properties().apply {
+    file("../version.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+}
+val buildNumber = (
+    System.getenv("SWDS_VERSION_CODE")
+        ?: System.getenv("GITHUB_RUN_NUMBER")
+        ?: "47"
+    ).toInt()
 
 android {
     namespace = "ru.skywige.swds"
@@ -42,7 +56,7 @@ android {
                 keyAlias = signingKeyAlias
                 keyPassword = signingKeyPassword
             } else {
-                storeFile = file("ci-fallback.jks")
+                storeFile = fallbackJks
                 storePassword = "swds-fallback"
                 keyAlias = "swds"
                 keyPassword = "swds-fallback"

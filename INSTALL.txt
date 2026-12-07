@@ -1,0 +1,1 @@
+Replace the matching files in your repository, commit, and push. GitHub Actions will use app/ci-fallback.jks when signing secrets are absent. See BUILD_APK.md for the signature compatibility warning.

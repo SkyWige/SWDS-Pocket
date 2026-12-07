@@ -1,51 +1,24 @@
 # Сборка SWDS Pocket 1.13
 
-## Требования
-- Windows 10/11 или Linux/macOS
-- JDK 17
-- Android SDK с Android 35
-- Исходный приватный keystore, которым подписана установленная версия Pocket
+## Сборка через GitHub Actions без секретов
 
-## Важно о подписи
-Чтобы установить APK поверх существующего SWDS Pocket без удаления приложения и потери локальных данных, нужна **та же подпись**, что у установленной версии. Не используйте `app/ci-fallback.jks` для production-обновления.
+В репозитории уже хранится `app/ci-fallback.jks`. Если `SIGNING_KEYSTORE_B64` и `SIGNING_PASSWORD` не заданы, `app/build.gradle.kts` автоматически использует этот ключ. Дополнительные secrets и переменная `SWDS_ALLOW_TEST_KEY` не нужны.
 
-Храните keystore и пароль только у себя. Не отправляйте их в чат и не добавляйте в архив проекта.
+После замены `app/build.gradle.kts` на версию из этого обновления достаточно закоммитить и отправить изменения в репозиторий. Workflow `.github/workflows/build.yml` соберёт APK и загрузит его как artifact; для `main` также будет создан GitHub Release.
 
-По умолчанию Gradle ожидает:
-- `app/release.jks`
-- `SIGNING_PASSWORD`
-- alias `swds`
+## Важное ограничение подписи
 
-Если параметры отличаются, задайте:
-- `SWDS_KEYSTORE_PATH` — путь к keystore;
-- `SWDS_KEY_ALIAS` — alias ключа;
-- `SWDS_KEY_PASSWORD` — пароль ключа (если отличается от пароля хранилища).
+`ci-fallback.jks` хранится в репозитории и предназначен для сборок без приватных secrets. APK с ним можно установить как отдельную/тестовую установку. Обновить уже установленный Pocket без удаления приложения получится только в том случае, если установленная версия подписана тем же сертификатом `ci-fallback.jks`. Если ранее использовался другой приватный ключ, Android отклонит обновление из-за несовпадения подписи.
 
-## Windows 10/11
-1. Установите JDK 17 и Android SDK 35.
-2. Добавьте `ANDROID_HOME` или `ANDROID_SDK_ROOT` в переменные среды.
-3. Скопируйте исходный keystore в `app/release.jks` (или задайте `SWDS_KEYSTORE_PATH`).
-4. Задайте `SIGNING_PASSWORD` в переменных среды.
-5. Запустите `build-apk.bat`.
-6. APK появится в `app\\build\\outputs\\apk\\release\\app-release.apk`.
+Не публикуйте приватный production-keystore и не используйте публичный fallback-ключ для распространения конфиденциальных production-сборок.
 
-Пример временного задания пароля в текущем окне `cmd`:
-```bat
-set SIGNING_PASSWORD=ВАШ_ПАРОЛЬ
-set SWDS_KEY_ALIAS=swds
-build-apk.bat
-```
+## Локальная сборка
 
-## Linux / macOS
-```bash
-export ANDROID_HOME="$HOME/Android/Sdk"
-export SIGNING_PASSWORD='ВАШ_ПАРОЛЬ'
-export SWDS_KEY_ALIAS='swds'
-./build-apk.sh
-```
+Требуются JDK 17 и Android SDK 35. Укажите `ANDROID_HOME` или `ANDROID_SDK_ROOT`, затем выполните:
 
-## Версия
-`version.properties` задаёт версию `1.13`; код сборки по умолчанию `47`. При необходимости задайте `SWDS_VERSION_CODE` больше текущего `versionCode`.
+- Windows: `build-apk.bat`
+- Linux/macOS: `./build-apk.sh`
 
-## Тестовая сборка
-Публичный fallback-ключ разрешается только явным флагом `SWDS_ALLOW_TEST_KEY=true`. Такой APK предназначен для тестовой установки и может не обновить уже установленное приложение. Не распространяйте его как production-сборку.
+Если `app/release.jks` и `SIGNING_PASSWORD` заданы, будет использован приватный ключ. Иначе будет использован `app/ci-fallback.jks`.
+
+APK: `app/build/outputs/apk/release/app-release.apk`.

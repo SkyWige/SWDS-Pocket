@@ -10,16 +10,18 @@ if "%ANDROID_HOME%"=="" if "%ANDROID_SDK_ROOT%"=="" (
   exit /b 1
 )
 if "%SWDS_KEYSTORE_PATH%"=="" set "SWDS_KEYSTORE_PATH=app\release.jks"
-if not exist "%SWDS_KEYSTORE_PATH%" (
-  echo [ERROR] Signing keystore not found: %SWDS_KEYSTORE_PATH%
-  echo Copy your ORIGINAL private signing keystore here. Do not use ci-fallback.jks for an update.
-  exit /b 1
+if exist "%SWDS_KEYSTORE_PATH%" (
+  if "%SIGNING_PASSWORD%"=="" (
+    echo [WARN] Private keystore exists but SIGNING_PASSWORD is empty.
+    echo [WARN] Gradle will use the repository fallback key instead.
+    set "SWDS_KEYSTORE_PATH="
+  ) else (
+    for %%I in ("%SWDS_KEYSTORE_PATH%") do set "SWDS_KEYSTORE_PATH=%%~fI"
+  )
+) else (
+  echo [INFO] Private keystore not found. Using app\ci-fallback.jks.
+  set "SWDS_KEYSTORE_PATH="
 )
-if "%SIGNING_PASSWORD%"=="" (
-  echo [ERROR] Set SIGNING_PASSWORD in the environment.
-  exit /b 1
-)
-for %%I in ("%SWDS_KEYSTORE_PATH%") do set "SWDS_KEYSTORE_PATH=%%~fI"
 call gradlew.bat --no-daemon :app:assembleRelease
 if errorlevel 1 exit /b %errorlevel%
 echo.
