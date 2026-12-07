@@ -1,0 +1,4 @@
+Fixes from the GitHub Actions compileReleaseKotlin log:
+1. Replace unresolved EditText.singleLine property with setSingleLine(true).
+2. Import org.json.JSONObject used in PageBridge.performQuick().
+Replace the matching MainActivity.kt in the repository, commit, and push.

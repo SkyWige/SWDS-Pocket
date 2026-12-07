@@ -45,6 +45,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import java.net.HttpURLConnection
 import java.net.URL
+import org.json.JSONObject
 
 /**
  * Главный экран Pocket — локальные панели и WebView для существующих серверных модулей.
@@ -570,7 +571,7 @@ class MainActivity : Activity() {
             background = GradientDrawable().apply { setColor((pal.muted and 0x00FFFFFF) or 0x55000000); cornerRadius = dp(3).toFloat() }
         }, LinearLayout.LayoutParams(dp(40), dp(5)).apply { gravity = Gravity.CENTER_HORIZONTAL; bottomMargin = dp(6) })
         val search = android.widget.EditText(this).apply {
-            hint = "Найти модуль или действие…"; textSize = 14f; singleLine = true
+            hint = "Найти модуль или действие…"; textSize = 14f; setSingleLine(true)
             setPadding(dp(14), dp(10), dp(14), dp(10))
             setTextColor(pal.text); setHintTextColor(pal.muted)
             background = GradientDrawable().apply { cornerRadius = dp(14).toFloat(); setColor(pal.bg); setStroke(dp(1), (pal.muted and 0x00FFFFFF) or 0x33000000) }
