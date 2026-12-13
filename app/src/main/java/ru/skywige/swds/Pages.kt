@@ -3,7 +3,6 @@ package ru.skywige.swds
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.AlertDialog
 import android.appwidget.AppWidgetManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -44,26 +43,8 @@ abstract class LocalPageActivity : Activity() {
         web.setBackgroundColor(pal.bg)
         web.settings.javaScriptEnabled = true
         web.settings.domStorageEnabled = true
-        web.webViewClient = object : WebViewClient() {
-            override fun onPageFinished(view: WebView, url: String?) {
-                if (page == "settings") {
-                    val section = intent.getStringExtra("section")
-                    if (section in setOf("link", "health", "sub", "sync", "notify", "assist", "view", "data"))
-                        view.evaluateJavascript("document.querySelector('[data-s=\"$section\"]')?.click()", null)
-                }
-            }
-        }
-        web.webChromeClient = object : WebChromeClient() {
-            override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: android.webkit.JsResult): Boolean {
-                AlertDialog.Builder(this@LocalPageActivity)
-                    .setMessage(message ?: "Подтвердить действие?")
-                    .setPositiveButton("Продолжить") { _, _ -> result.confirm() }
-                    .setNegativeButton("Отмена") { _, _ -> result.cancel() }
-                    .setOnCancelListener { result.cancel() }
-                    .show()
-                return true
-            }
-        }
+        web.webViewClient = WebViewClient()
+        web.webChromeClient = WebChromeClient()
         web.addJavascriptInterface(JsBridge(), "Pocket")
         setContentView(web)
         web.loadUrl("file:///android_asset/$page.html")
@@ -187,11 +168,10 @@ abstract class LocalPageActivity : Activity() {
         @JavascriptInterface
         fun call(id: String, method: String, args: String) {
             val a = runCatching { JSONObject(args) }.getOrDefault(JSONObject())
-            val accepted = PocketExecutors.execute("page-$method") {
+            Thread {
                 val r = try { handle(id, method, a) } catch (e: Exception) { err(e.message) }
                 if (r != null) reply(id, r)
-            }
-            if (!accepted) reply(id, err("Приложение занято. Повторите действие через несколько секунд."))
+            }.start()
         }
     }
 
@@ -261,21 +241,29 @@ object Bridge {
         val errors = ArrayList<String>()
         for (u in urls.distinct()) {
             try {
-                val r = Api.pair(act, u, code, name, Build.MANUFACTURER + " " + Build.MODEL)
+                val r = Api.pair(u, code, name, Build.MANUFACTURER + " " + Build.MODEL)
                 if (!r.optBoolean("ok")) { errors.add(r.optString("error")); continue }
                 val servers = ArrayList<String>()
                 servers.add(u)
                 val rs = r.optJSONArray("servers")
                 if (rs != null) for (i in 0 until rs.length()) servers.add(rs.optString(i).trimEnd('/'))
                 urls.forEach { servers.add(it) }
-                p.servers = servers.filter { it.isNotEmpty() }.distinct()
-                p.activeServer = u
-                p.token = r.optString("token")
-                p.deviceId = r.optString("device_id")
-                p.deviceName = name
-                p.serverName = r.optString("server_name", "SWDS")
-                p.serverId = r.optString("server_id")
-                p.lastQueueId = 0
+                synchronized(SubSync) {
+                    if (p.paired) p.replicaId
+                    LocalServer.forgetSession()
+                    p.token = ""
+                    p.selectReplica(r.optString("server_id"), r.optString("user"), r.getString("device_id"))
+                    p.servers = servers.filter { it.isNotEmpty() }.distinct()
+                    p.activeServer = u
+                    p.deviceId = r.optString("device_id")
+                    p.deviceName = name
+                    p.serverName = r.optString("server_name", "SWDS")
+                    p.serverId = r.optString("server_id")
+                    p.lastQueueId = 0
+                    p.token = r.getString("token")
+                    SubSync.resetStatus()
+                }
+                PocketWidgets.refresh(act)
                 // старые уведомления из очереди сервера новому телефону не показываем
                 runCatching { hello(act) }.getOrNull()?.let { p.lastQueueId = it.optLong("last_id", 0) }
                 SyncWorker.schedule(act)
@@ -341,10 +329,13 @@ class SettingsActivity : LocalPageActivity() {
                     if (p.screenTimeEnabled) SyncWorker.now(this, "screen", manual = true)
                 }
                 if (a.has("camera_name")) p.cameraName = a.optString("camera_name").trim().ifEmpty { p.deviceName }
+                if(a.has("replica_reminders"))p.replicaReminders=a.optBoolean("replica_reminders")
+                if (a.has("replica_backup")) p.replicaBackup=a.optBoolean("replica_backup")
                 if (a.has("sub_enabled")) {
                     p.subEnabled = a.optBoolean("sub_enabled")
                     if (p.subEnabled) { LocalServer.start(this); SyncWorker.now(this, "sub", manual = true) } else LocalServer.stop()
                 }
+                if (a.has("replica_reminders") || a.has("sub_enabled")) ReplicaReminders.schedule(this)
                 if (a.has("sub_level")) p.subLevel = a.optInt("sub_level", 2)
                 if (a.has("sub_window")) p.subWindowDays = a.optInt("sub_window", 30)
                 if (a.has("sub_datasets")) a.optJSONArray("sub_datasets")?.let { arr -> p.subDatasets = (0 until arr.length()).map { arr.optString(it) } }
@@ -357,6 +348,7 @@ class SettingsActivity : LocalPageActivity() {
                     val arr = a.optJSONArray("servers") ?: JSONArray()
                     p.servers = (0 until arr.length()).map { arr.optString(it).trim().trimEnd('/') }.filter { it.isNotEmpty() }
                     if (p.activeServer !in p.servers) p.activeServer = p.servers.firstOrNull() ?: ""
+                    a.optJSONObject("routes")?.let{ p.setRoutes(it) }
                 }
                 if (a.has("tile")) p.tileCommand = a.optJSONObject("tile")
                 if (a.has("feed_enabled")) p.feedEnabled = a.optBoolean("feed_enabled")
@@ -382,11 +374,6 @@ class SettingsActivity : LocalPageActivity() {
                 PushService.start(this, reconnect = true)
                 ok(JSONObject().put("server", p.activeServer).put("ms", System.currentTimeMillis() - t0)
                     .put("user", r.optString("user")).put("device", r.optJSONObject("device")))
-            }
-            "tls_reset_pin" -> {
-                val host = Uri.parse(p.activeServer).host ?: return err("Не удалось определить адрес сервера")
-                ServerTrust.resetPin(this, host)
-                ok(JSONObject().put("host", host).put("message", "Доверие к сертификату сброшено. Следующее подключение закрепит текущий сертификат."))
             }
             "test_notify" -> {
                 Notifier.show(this, JSONObject().put("id", 99).put("title", "🧪 Проверка").put("body", "Так выглядят уведомления SWDS")
@@ -417,7 +404,11 @@ class SettingsActivity : LocalPageActivity() {
             "open_places" -> { main.post { startActivity(Intent(this, PlacesActivity::class.java)) }; ok() }
             "open_games" -> { main.post { startActivity(Intent(this, GamesActivity::class.java)) }; ok() }
             "open_camera" -> { main.post { startActivity(CameraActivity.intent(this)) }; ok() }
-            "sub_state" -> SubSync.state(this)
+            "sub_state" -> SubSync.state(this).put("backups",ReplicaBackup.list(this))
+            "replica_clear_log" -> { LocalStore.get(this).meta("conflict_history","[]"); ok() }
+            "replica_backup" -> ReplicaBackup.save(this)
+            "replica_restore" -> ReplicaBackup.restore(this,a.getString("id"))
+
             "sub_sync" -> { SyncWorker.now(this, "sub", manual = true); ok() }
             "sub_open" -> {
                 main.post { startActivity(Intent(this, MainActivity::class.java).putExtra("offline", true).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)) }

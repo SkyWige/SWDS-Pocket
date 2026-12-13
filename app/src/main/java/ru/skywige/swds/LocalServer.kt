@@ -28,13 +28,21 @@ import java.util.concurrent.Executors
 object LocalServer {
     @Volatile private var socket: ServerSocket? = null
     @Volatile var port = 0
-    private val pool = Executors.newCachedThreadPool()
+    private val pool = Executors.newFixedThreadPool(8)
+    @Volatile var sessionCookie = "pocket_session=" + java.util.UUID.randomUUID().toString()
+        private set
+
+    @Synchronized fun forgetSession() {
+        stop()
+        sessionCookie = "pocket_session=" + java.util.UUID.randomUUID().toString()
+    }
 
     fun url(ctx: Context): String = "http://127.0.0.1:${if (port > 0) port else Prefs(ctx).subPort}"
 
     @Synchronized
     fun start(ctx: Context) {
         val p = Prefs(ctx)
+        if (!p.paired || !p.subEnabled) { stop(); return }
         val want = p.subPort
         val lan = p.subLan
         val cur = socket
@@ -56,6 +64,7 @@ object LocalServer {
     fun stop() {
         runCatching { socket?.close() }
         socket = null
+        port = 0
     }
 
     private fun loop(ctx: Context, s: ServerSocket) {
@@ -108,7 +117,7 @@ object LocalServer {
         val status = mapOf(200 to "OK", 204 to "No Content", 206 to "Partial Content", 302 to "Found", 400 to "Bad Request",
             401 to "Unauthorized", 404 to "Not Found", 416 to "Range Not Satisfiable", 500 to "Error")[code] ?: "OK"
         val h = StringBuilder("HTTP/1.1 $code $status\r\nContent-Type: $type\r\nContent-Length: ${data.size}\r\nConnection: close\r\n" +
-                "Cache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\n")
+                "Cache-Control: no-store\r\n")
         extra.forEach { (k, v) -> h.append("$k: $v\r\n") }
         h.append("\r\n")
         out.write(h.toString().toByteArray(Charsets.UTF_8))
@@ -119,7 +128,7 @@ object LocalServer {
     private fun json(out: OutputStream, o: Any, code: Int = 200) = send(out, code, "application/json; charset=utf-8", o.toString().toByteArray(Charsets.UTF_8))
 
     private fun mime(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
-        "html", "htm" -> "text/html; charset=utf-8"; "js" -> "application/javascript; charset=utf-8"; "css" -> "text/css; charset=utf-8"
+        "html", "htm" -> "text/html; charset=utf-8"; "js", "mjs" -> "application/javascript; charset=utf-8"; "css" -> "text/css; charset=utf-8"
         "json" -> "application/json; charset=utf-8"; "svg" -> "image/svg+xml"; "png" -> "image/png"; "jpg", "jpeg" -> "image/jpeg"
         "webp" -> "image/webp"; "mp3" -> "audio/mpeg"; "m4a", "aac" -> "audio/mp4"; "flac" -> "audio/flac"; "ogg", "oga", "opus" -> "audio/ogg"
         "wav" -> "audio/wav"; "mp4", "m4v" -> "video/mp4"; "webm", "mkv" -> "video/webm"; "woff2" -> "font/woff2"
@@ -132,9 +141,20 @@ object LocalServer {
         val out = sock.getOutputStream()
         val p = Prefs(ctx)
         // из сети (не с самого телефона) — только по токену саб-сервера
-        if (!sock.inetAddress.isLoopbackAddress) {
+        if (!p.paired || !p.subEnabled) { send(out,401,"text/plain",ByteArray(0)); return }
+        if (sock.inetAddress.isLoopbackAddress) {
+            val authorized = r.headers["cookie"].orEmpty().split(";").any { it.trim() == sessionCookie }
+            if (!authorized || r.headers["host"] != "127.0.0.1:$port") {
+                send(out,401,"text/plain",ByteArray(0)); return
+            }
+        } else {
             val tok = r.query["token"] ?: r.headers["authorization"]?.removePrefix("Bearer ")?.trim() ?: ""
             if (!p.subLan || tok != p.subToken) { json(out, JSONObject().put("ok", false).put("error", "Нужен токен саб-сервера"), 401); return }
+        }
+        val origin = r.headers["origin"]
+        if (origin != null && origin != "http://" + r.headers["host"]) {
+            json(out, JSONObject().put("ok", false).put("error", "Другой источник"), 401)
+            return
         }
         if (r.method == "OPTIONS") { send(out, 204, "text/plain", ByteArray(0), mapOf("Access-Control-Allow-Methods" to "GET,POST,DELETE",
             "Access-Control-Allow-Headers" to "Content-Type, Authorization")); return }
@@ -156,7 +176,7 @@ object LocalServer {
     /** Файлы офлайн-приложения: сначала из пакета сервера, иначе — встроенная копия в APK. */
     private fun static(ctx: Context, out: OutputStream, rel: String) {
         if (rel.contains("..")) { json(out, JSONObject().put("ok", false), 400); return }
-        val f = File(ctx.filesDir, "offline/$rel")
+        val f = File(OfflinePack.current(LocalStore.get(ctx).packRoot), rel)
         if (f.isFile) { send(out, 200, mime(f.name), f.readBytes()); return }
         if (rel.startsWith("app/")) {
             val bytes = runCatching { ctx.assets.open("offline/" + rel.removePrefix("app/")).use { it.readBytes() } }.getOrNull()
@@ -210,16 +230,23 @@ object LocalServer {
             "sync" -> json(out, SubSync.sync(ctx))
             "records" -> {
                 val ds = seg.getOrNull(1) ?: return json(out, JSONObject().put("ok", false).put("error", "набор?"), 400)
-                if (ds !in SubSync.DATASETS) return json(out, JSONObject().put("ok", false).put("error", "нет набора $ds"), 404)
+                if (ds !in SubSync.DATASETS || ds !in p.subDatasets) return json(out, JSONObject().put("ok", false).put("error", "нет набора $ds"), 404)
+                if (r.method != "GET" && !st.canWrite(ds)) return json(out, JSONObject().put("ok", false).put("error","Только просмотр"), 400)
                 when (r.method) {
                     "GET" -> json(out, JSONObject().put("ok", true).put("records", st.list(ds)))
                     "POST" -> {
                         val data = body.optJSONObject("data") ?: return json(out, JSONObject().put("ok", false).put("error", "data?"), 400)
+                        if (ds == "wallet" && (body.optString("uid").let { it.isNotBlank() && it != "null" } ||
+                            data.optString("type") !in setOf("income", "expense") ||
+                            !data.optDouble("amount").let { it.isFinite() && it > 0 })) {
+                            return json(out, JSONObject().put("ok", false).put("error", "Проверьте операцию и сумму"), 400)
+                        }
                         val uid = st.upsertLocal(ds, body.optString("uid").takeIf { it.isNotEmpty() && it != "null" }, data, p.subNodeId)
-                        SubKick.soon(ctx)
+                        PocketWidgets.refresh(ctx); SubKick.soon(ctx)
                         json(out, JSONObject().put("ok", true).put("uid", uid))
                     }
-                    "DELETE" -> { seg.getOrNull(2)?.let { st.deleteLocal(ds, it) }; SubKick.soon(ctx); json(out, JSONObject().put("ok", true)) }
+                    "DELETE" -> { if (ds == "wallet") return json(out, JSONObject().put("ok", false).put("error", "Удаление только на основном сервере"), 400)
+                        seg.getOrNull(2)?.let { st.deleteLocal(ds, it) }; PocketWidgets.refresh(ctx); SubKick.soon(ctx); json(out, JSONObject().put("ok", true)) }
                     else -> json(out, JSONObject().put("ok", false), 400)
                 }
             }

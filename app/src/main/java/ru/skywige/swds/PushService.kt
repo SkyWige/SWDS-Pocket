@@ -15,8 +15,6 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
-import java.io.IOException
-import java.util.concurrent.ThreadLocalRandom
 
 /**
  * Постоянное соединение с SWDS (Server-Sent Events): уведомления, вопросы, файлы, буфер обмена
@@ -27,6 +25,7 @@ class PushService : Service() {
     @Volatile private var conn: HttpURLConnection? = null
     private var thread: Thread? = null
     private val wake = Object()
+    private var reconnectPending = false
     private var netCb: ConnectivityManager.NetworkCallback? = null
     private var lastText = ""
     private val mainH = android.os.Handler(android.os.Looper.getMainLooper())
@@ -53,12 +52,7 @@ class PushService : Service() {
         netCb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 kick(reconnect = true)
-                ConnectionManager.retryNow()
                 if (Prefs(this@PushService).subEnabled) SubKick.soon(this@PushService)   // связь появилась — слить офлайн-правки
-            }
-            override fun onLost(network: Network) {
-                // Сам обрыв будет зафиксирован циклом SSE. Не считаем один и тот же обрыв дважды.
-                kick(reconnect = true)
             }
         }
         runCatching { cm.registerDefaultNetworkCallback(netCb!!) }
@@ -70,10 +64,10 @@ class PushService : Service() {
     }
 
     private fun reportAsync(delayMs: Long = 0) {
-        PocketExecutors.execute("device-report") {
-            if (delayMs > 0) Thread.sleep(delayMs)
+        Thread {
+            if (delayMs > 0) runCatching { Thread.sleep(delayMs) }
             runCatching { Device.send(this) }
-        }
+        }.start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -89,8 +83,7 @@ class PushService : Service() {
 
     override fun onDestroy() {
         running = false
-        runCatching { conn?.disconnect() }
-        kick(false)
+        kick(true)
         netCb?.let { runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } }
         runCatching { unregisterReceiver(powerRx) }
         runCatching { contentResolver.unregisterContentObserver(filesObserver) }
@@ -99,8 +92,15 @@ class PushService : Service() {
     }
 
     private fun kick(reconnect: Boolean) {
-        if (reconnect) runCatching { conn?.disconnect() }
-        synchronized(wake) { wake.notifyAll() }
+        // Closing a stream can wait for a socket read. Never do this on the service main thread.
+        val old = conn
+        synchronized(wake) {
+            reconnectPending = reconnect
+            wake.notifyAll()
+        }
+        if (reconnect && old != null) {
+            Thread({ runCatching { old.disconnect() } }, "swds-stream-close").start()
+        }
     }
 
     private fun status(text: String) {
@@ -115,6 +115,7 @@ class PushService : Service() {
         while (running) {
             val p = Prefs(this)
             if (!p.paired) { stopSelf(); return }
+            synchronized(wake) { reconnectPending = false }
             try {
                 if (firstConnect) {
                     runCatching { Events.catchUp(this) }
@@ -127,16 +128,17 @@ class PushService : Service() {
                     status("Телефон отвязан от сервера")
                     p.unpair(); stopSelf(); return
                 }
-                ConnectionManager.streamFailed(this, e.message ?: "Ошибка соединения")
-                status("Нет связи с SWDS · повторное подключение")
+                status("Нет связи с SWDS — повтор через ${backoff} с")
             } catch (e: Exception) {
-                ConnectionManager.streamFailed(this, e.message ?: "Поток событий прерван")
-                status("Нет связи с SWDS · повторное подключение")
+                status("Нет связи с SWDS — повтор через ${backoff} с")
             }
             if (!running) break
-            val jitter = ThreadLocalRandom.current().nextLong(0, maxOf(1, backoff / 3))
-            synchronized(wake) { runCatching { wake.wait((backoff + jitter) * 1000) } }
-            backoff = minOf((backoff * 2), 90)
+            val restart = synchronized(wake) {
+                if (running && !reconnectPending) runCatching { wake.wait(backoff * 1000) }
+                reconnectPending
+            }
+            if (restart) { backoff = 2L; continue }
+            backoff = minOf(backoff * 2, 120)
             firstConnect = firstConnect || backoff > 30
         }
     }
@@ -144,25 +146,19 @@ class PushService : Service() {
     private fun stream() {
         val after = Prefs(this).lastQueueId
         Api.withServer(this, "/modules/mobile/api/stream?after=$after", "GET", 10000, 75000) { c ->
+            if (!running || synchronized(wake) { reconnectPending }) return@withServer
             conn = c
             try {
                 c.setRequestProperty("Accept", "text/event-stream")
                 val code = c.responseCode
                 if (code == 401 || code == 403) throw ApiException("Нет доступа", 401)
                 if (code >= 400) throw ApiException("Ошибка $code", code)
-                val connectedUrl = c.url
-                val server = "${connectedUrl.protocol}://${connectedUrl.authority}"
-                // Api.withServer может подключить резервный адрес. Запоминаем именно тот,
-                // который реально открыл SSE, а не прежний activeServer.
-                Prefs(this).activeServer = server
-                ServerTrust.pinIfMissing(this, server, c)
-                status("На связи · ${server.substringAfter("://")}")
-                ConnectionManager.streamConnected(this, server)
+                status("На связи · ${Prefs(this).activeServer.substringAfter("://")}")
                 reportAsync()
-                PocketExecutors.execute("flush-pending") {
+                Thread {                                             // связь есть — отправить накопленное без сети
                     runCatching { if (OfflineQueue.count(this) > 0) OfflineQueue.flush(this) }
                     runCatching { FeedStore.flush(this) }
-                }
+                }.start()
                 Prefs(this).lastStreamOk = System.currentTimeMillis()
                 BufferedReader(InputStreamReader(c.inputStream, Charsets.UTF_8)).use { r ->
                     val data = StringBuilder()
@@ -181,10 +177,9 @@ class PushService : Service() {
                         }
                     }
                 }
-                if (running) throw IOException("Поток событий завершился")
             } finally {
+                conn = null
                 runCatching { c.disconnect() }
-                if (conn === c) conn = null
             }
         }
     }

@@ -10,6 +10,82 @@ import org.json.JSONObject
 class Prefs(ctx: Context) {
     private val sp: SharedPreferences = ctx.applicationContext.getSharedPreferences("swds", Context.MODE_PRIVATE)
 
+    private val appContext = ctx.applicationContext
+    val replicaId: String
+        get() = if (!paired) "unpaired" else sp.getString("replica_id",null) ?: synchronized(Prefs::class.java) {
+            sp.getString("replica_id",null) ?: run {
+                val key = ReplicaPolicy.identity(serverId, hello.optString("user"), deviceId)
+                val old = appContext.getDatabasePath("subserver.db").exists() && !sp.contains("legacy_owner")
+                val edit = sp.edit().putString("replica_id",key)
+                if (old) edit.putString("legacy_owner",key)
+                edit.apply()
+                key
+            }
+        }
+    fun databaseFor(key: String) = if (key == sp.getString("legacy_owner",null)) "subserver.db" else "sub-$key.db"
+    fun selectReplica(server: String, user: String, device: String) {
+        val key=ReplicaPolicy.identity(server,user,device)
+        require(key!="unpaired")
+        val edit=sp.edit().putString("replica_id",key)
+        if (!sp.contains("legacy_owner")) edit.putString("legacy_owner","reserved")
+        if (sp.getString("replica_id",null)!=key) {
+            edit.remove("sub_node_id").remove("sub_token").putBoolean("sub_lan",false)
+                .remove("hello").remove("last_stream_ok").remove("quick_meta")
+            for(k in sp.all.keys) if(k.startsWith("wcache_")) edit.remove(k)
+        }
+        check(edit.commit()) { "Не удалось переключить профиль" }
+    }
+    var replicaReminders: Boolean
+        get() = sp.getBoolean("replica_reminders", false)
+        set(v) = sp.edit().putBoolean("replica_reminders",v).apply()
+    var replicaBackup: Boolean
+        get() = sp.getBoolean("replica_backup", true)
+        set(v) = sp.edit().putBoolean("replica_backup",v).apply()
+
+    fun transport():String = runCatching {
+        val manager=appContext.getSystemService(android.net.ConnectivityManager::class.java)
+        val caps=manager.getNetworkCapabilities(manager.activeNetwork)
+        when {
+            caps==null -> "other"
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
+            else -> "other"
+        }
+    }.getOrDefault("other")
+
+    fun routes():JSONObject = JSONObject().apply {
+        for (type in listOf("wifi","vpn","cell")) {
+            put(type,sp.getString("route:$replicaId:$type",""))
+            put("last_$type",sp.getString("route_ok:$replicaId:$type",""))
+        }
+    }
+    fun setRoutes(map:JSONObject) {
+        val edit=sp.edit()
+        for(type in listOf("wifi","vpn","cell")){
+            val url=map.optString(type)
+            edit.putString("route:$replicaId:$type",url.takeIf{it in servers}.orEmpty())
+        }
+        edit.apply()
+    }
+    fun ordered(type:String=transport()):List<String>{
+        val list=servers
+        val now=System.currentTimeMillis()
+        val key="$replicaId:$type"
+        val cool=list.filter { sp.getLong("route_fail:$key:$it",0L)-now in 1L..45000L }.toSet()
+        return ReplicaPolicy.order(list,sp.getString("route:$key","").orEmpty(),
+            sp.getString("route_ok:$key","").orEmpty(),activeServer,cool)
+    }
+    fun routeResult(type:String,url:String,worked:Boolean){
+        val key="$replicaId:$type"
+        val edit=sp.edit()
+        if(worked){
+            edit.remove("route_fail:$key:$url")
+            edit.putString("route_ok:$key",url)
+        }else edit.putLong("route_fail:$key:$url",System.currentTimeMillis()+45000L)
+        edit.apply()
+    }
+
     var servers: List<String>
         get() = jsonList(sp.getString("servers", "[]"))
         set(v) = sp.edit().putString("servers", JSONArray(v.map { it.trimEnd('/') }.distinct()).toString()).apply()
@@ -38,25 +114,6 @@ class Prefs(ctx: Context) {
     var serverName: String
         get() = sp.getString("server_name", "SWDS") ?: "SWDS"
         set(v) = sp.edit().putString("server_name", v).apply()
-
-    /** SHA-256 отпечатки TLS-сертификатов, закреплённые отдельно для каждого hostname. */
-    var serverPins: JSONObject
-        get() = runCatching { JSONObject(sp.getString("server_pins", "{}") ?: "{}") }.getOrDefault(JSONObject())
-        set(v) = sp.edit().putString("server_pins", v.toString()).apply()
-
-    fun serverPin(host: String): String? = serverPins.optString(host.lowercase()).takeIf { it.isNotBlank() }
-
-    fun setServerPin(host: String, fingerprint: String) {
-        val pins = serverPins
-        pins.put(host.lowercase(), fingerprint.uppercase())
-        serverPins = pins
-    }
-
-    fun clearServerPin(host: String) {
-        val pins = serverPins
-        pins.remove(host.lowercase())
-        serverPins = pins
-    }
 
     var lastQueueId: Long
         get() = sp.getLong("last_queue_id", 0L)
@@ -117,7 +174,7 @@ class Prefs(ctx: Context) {
 
     // ── саб-сервер: офлайн-работа и синхронизация с основным SWDS ──
     var subEnabled: Boolean
-        get() = sp.getBoolean("sub_enabled", false)
+        get() = sp.getBoolean("sub_enabled", true)
         set(v) = sp.edit().putBoolean("sub_enabled", v).apply()
     val subNodeId: String
         get() = sp.getString("sub_node_id", null) ?: ("ph-" + java.util.UUID.randomUUID().toString().replace("-", "").take(10))
@@ -129,7 +186,7 @@ class Prefs(ctx: Context) {
         get() = sp.getInt("sub_window", 30)
         set(v) = sp.edit().putInt("sub_window", v.coerceIn(1, 3650)).apply()
     var subDatasets: List<String>
-        get() = (sp.getString("sub_datasets", null) ?: "tasks,shopping,calendar,notes,wallet").split(",").filter { it.isNotBlank() }
+        get() = (sp.getString("sub_datasets", null) ?: "tasks,shopping,calendar,notes,wallet,inventory,jobs,kufar").split(",").filter { it.isNotBlank() }
         set(v) = sp.edit().putString("sub_datasets", v.joinToString(",")).apply()
     var subLan: Boolean                       // локальный сервер доступен другим устройствам в сети (по токену)
         get() = sp.getBoolean("sub_lan", false)
@@ -141,7 +198,7 @@ class Prefs(ctx: Context) {
         get() = sp.getString("sub_token", null) ?: java.util.UUID.randomUUID().toString().replace("-", "").take(20)
             .also { sp.edit().putString("sub_token", it).apply() }
     var mediaAutoCache: Boolean               // сыгранная по сети музыка сама сохраняется на телефон
-        get() = sp.getBoolean("media_auto_cache", true)
+        get() = sp.getBoolean("media_auto_cache", false)
         set(v) = sp.edit().putBoolean("media_auto_cache", v).apply()
     var mediaCacheMb: Int
         get() = sp.getInt("media_cache_mb", 2048)
@@ -320,22 +377,6 @@ class Prefs(ctx: Context) {
 
     fun quickCache(): JSONArray = hello.optJSONArray("quick") ?: JSONArray()
 
-
-    /** Закреплённые серверные разделы на локальной главной Pocket. */
-    var favoriteModules: List<String>
-        get() = jsonList(sp.getString("favorite_modules", "[]"))
-        set(v) = sp.edit().putString("favorite_modules", JSONArray(v.distinct().take(24)).toString()).apply()
-
-    /** Последние открытые разделы Pocket, newest first. */
-    var recentModules: List<String>
-        get() = jsonList(sp.getString("recent_modules", "[]"))
-        set(v) = sp.edit().putString("recent_modules", JSONArray(v.distinct().take(12)).toString()).apply()
-
-    fun rememberModule(path: String) {
-        if (!path.startsWith("/") || path.startsWith("//")) return
-        recentModules = listOf(path) + recentModules.filter { it != path }
-    }
-
     /** Правила синхронизации папок телефона → SWDS: [{id, uri, name, dest, dest_label, mode}] */
     var syncRules: JSONArray
         get() = runCatching { JSONArray(sp.getString("sync_rules", "[]")) }.getOrDefault(JSONArray())
@@ -360,22 +401,23 @@ class Prefs(ctx: Context) {
     val paired: Boolean get() = token.isNotEmpty() && servers.isNotEmpty()
 
     fun unpair() {
+        if (paired) replicaId
+        LocalServer.forgetSession()
         sp.edit().remove("token").remove("device_id").remove("last_queue_id").remove("active_server")
-            .remove("pass_pair").remove("pass_bio").remove("games_synced").remove("server_pins").apply()
+            .remove("pass_pair").remove("pass_bio").remove("games_synced").apply()
+        PocketWidgets.refresh(appContext)
     }
 
     /** Состояние для страниц настроек (assets). */
     fun toJson(): JSONObject = JSONObject().apply {
-        put("servers", JSONArray(servers)); put("active_server", activeServer); put("device_name", deviceName)
+        put("routes",routes());put("transport",transport());put("servers", JSONArray(servers)); put("active_server", activeServer); put("device_name", deviceName)
         put("device_id", deviceId); put("server_name", serverName); put("paired", paired); put("server_id", serverId)
-        put("favorite_modules", JSONArray(favoriteModules)); put("recent_modules", JSONArray(recentModules))
-        put("server_pins", serverPins)
         put("persistent_push", persistentPush); put("report_location", reportLocation); put("report_device", reportDevice)
         put("track_routes", trackRoutes); put("track_interval", trackInterval)
         put("track_mode", trackMode); put("places_interval", placesInterval)
         put("pass_paired", passPair != null); put("pass_bio", passBio.isNotEmpty()); put("pass_clip_sec", passClipSec)
         put("games_enabled", gamesEnabled); put("screen_time_enabled", screenTimeEnabled); put("camera_name", cameraName)
-        put("sub_enabled", subEnabled); put("sub_level", subLevel); put("sub_window", subWindowDays); put("sub_datasets", JSONArray(subDatasets))
+        put("replica_reminders",replicaReminders);put("replica_backup", replicaBackup); put("sub_enabled", subEnabled); put("sub_level", subLevel); put("sub_window", subWindowDays); put("sub_datasets", JSONArray(subDatasets))
         put("sub_lan", subLan); put("sub_port", subPort); put("sub_token", subToken); put("sub_node_id", subNodeId)
         put("media_auto_cache", mediaAutoCache); put("media_cache_mb", mediaCacheMb); put("camera_lens", cameraLens)
         put("receive_files", receiveFiles); put("sync_rules", syncRules); put("tile_command", tileCommand ?: JSONObject.NULL)

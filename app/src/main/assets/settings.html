@@ -20,16 +20,25 @@
       <button class="btn sm" id="check">Проверить</button></div>
     <label class="f">Адреса SWDS (по одному в строке; сначала домашний, потом внешний)
       <textarea id="servers" autocapitalize="off" spellcheck="false" style="min-height:80px"></textarea></label>
+    <details style="margin:12px 0"><summary>Адреса для разных сетей</summary>
+      <p class="muted">Сначала пробуем выбранный адрес. Если он недоступен, запоминаем успешное подключение для этого типа сети. Измените список адресов и сохраните его до выбора.</p>
+      <div id="route-list"></div>
+    </details>
     <label class="f">Имя телефона<input type="text" id="dname"></label>
-    <div class="row"><div class="t"><b>Сертификат HTTPS</b><small id="tls-pin">Проверка сертификата сервера</small></div><button class="btn sm" id="tls-reset">Сбросить</button></div>
-    <p class="muted">При первом защищённом подключении Pocket запоминает SHA-256 сертификата сервера. Если сертификат неожиданно изменился, приложение остановит соединение. Сбрасывайте закрепление только после проверки нового сертификата на своём сервере.</p>
     <div class="btns"><button class="btn" id="find-srv">🔍 Найти в сети</button><button class="btn pri" id="save-srv">Сохранить</button></div>
   </div>
 
   <div class="card" data-sec="sub">
     <h2>🖧 Саб-сервер на телефоне</h2>
-    <p class="muted" style="margin:0 0 8px">Телефон хранит актуальные задачи, покупки, календарь, заметки и траты и работает с ними без сети.
-      Всё сделанное офлайн уходит на основной SWDS при подключении; споры за одно и то же поле решает уровень сервера.</p>
+    <p class="muted">Телефон хранит выбранные записи. Офлайн-изменения уходят на сервер при подключении. Фотографии и видео в обмен не входят.</p>
+    <div id="replica-box" style="border:1px solid var(--line);border-radius:16px;padding:14px;margin:12px 0">
+      <b id="replica-status" role="status">Проверяю состояние…</b>
+      <progress id="replica-progress" value="0" max="100" style="width:100%;margin:12px 0 4px;accent-color:var(--acc)"></progress>
+      <div id="replica-hint" class="muted"></div><div id="replica-rows"></div>
+      <details id="replica-conflicts" hidden><summary id="conflict-count"></summary>
+      <p class="muted">Последние 12 расхождений. Показаны фрагменты значений до и после слияния.</p>
+      <div id="conflict-log"></div><button class="btn" id="conflict-clear">Очистить журнал телефона</button></details>
+    </div>
     <div class="row"><div class="t"><b>Включить саб-сервер</b><small id="sub-st">—</small></div><label class="sw"><input type="checkbox" id="sub-en"><span></span></label></div>
     <label class="f">Уровень этого телефона
       <select id="sub-level"><option value="1">1 — главный: его правки важнее сервера</option><option value="2">2 — обычный (рекомендуется)</option><option value="3">3 — подчинённый: сервер всегда главнее</option></select></label>
@@ -37,6 +46,18 @@
     <div class="f">Что синхронизировать<div id="sub-ds" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px"></div></div>
     <div class="row"><div class="t"><b>Доступ из домашней сети</b><small id="sub-lan-st">Другие устройства могут открыть саб-сервер телефона по адресу и токену</small></div><label class="sw"><input type="checkbox" id="sub-lan"><span></span></label></div>
     <div class="btns"><button class="btn" id="sub-open">📴 Открыть офлайн-режим</button><button class="btn pri" id="sub-sync">🔄 Синхронизировать</button></div>
+  </div>
+  <div class="card" data-sec="sub">
+    <h2>Напоминания телефона</h2>
+    <label class="chip"><input type="checkbox" id="replica-remind">Задачи и события с указанным временем</label>
+    <p class="muted">Работают без сети. Android может задерживать фоновую проверку. Если сервер тоже напоминает о событии, возможны два уведомления.</p>
+  </div>
+  <div class="card" data-sec="sub">
+    <h2>Локальные копии</h2>
+    <label class="chip"><input type="checkbox" id="replica-auto">После успешного обмена раз в сутки</label>
+    <p class="muted">Три автоматические и три ручные копии в памяти приложения. При удалении Pocket они удаляются. Текущая очередь сохраняется, старые неподтверждённые операции из копии не отправляются.</p>
+    <button class="btn pri" id="replica-save">Создать копию</button>
+    <div id="replica-backups"></div>
   </div>
   <div class="card" data-sec="sub">
     <h2>🎵 Музыка и видео на телефоне</h2>
@@ -225,12 +246,20 @@ function render() {
   $("ver").textContent = (st.server_name || "SWDS") + " · " + (st.active_server || "");
   $("ver2").textContent = "Версия " + st.version + " · устройство " + (st.device_id || "—");
   $("srv").textContent = st.active_server || "—";
+  const holder=$("route-list");holder.replaceChildren();
+  for(const [key,name] of [["wifi","Wi-Fi"],["cell","Мобильная сеть"],["vpn","VPN"]]){
+    const label=document.createElement("label");label.className="f";
+    label.textContent=name+(st.transport===key?" · сейчас":"");
+    const sel=document.createElement("select");sel.id="route-"+key;
+    sel.add(new Option("Автоматически",""));
+    for(const url of st.servers||[])sel.add(new Option(url,url));
+    sel.value=st.routes?.[key]||"";
+    const hint=document.createElement("small");
+    hint.textContent=st.routes?.["last_"+key]?"Последний успешный · "+st.routes["last_"+key]:"";
+    label.append(sel,hint);holder.append(label);
+  }
   $("servers").value = (st.servers || []).join("\n");
   $("dname").value = st.device_name || "";
-  const activeHost = (() => { try { return new URL(st.active_server).hostname.toLowerCase(); } catch(e) { return ""; } })();
-  const pin = activeHost && st.server_pins ? st.server_pins[activeHost] : "";
-  $("tls-pin").textContent = pin ? `Закреплён SHA-256: ${pin.slice(0, 24)}…` : "Сертификат ещё не закреплён или сервер использует HTTP";
-  $("tls-reset").disabled = !pin;
   $("push").checked = !!st.persistent_push;
   $("rdev").checked = !!st.report_device;
   $("rscreen").checked = !!st.screen_time_enabled;
@@ -340,14 +369,8 @@ $("find-srv").onclick = async () => {
 $("save-srv").onclick = async () => {
   const servers = $("servers").value.split(/\n+/).map(s => s.trim()).filter(Boolean)
     .map(s => /^https?:\/\//.test(s) ? s : "http://" + s);
-  const r = await P.call("save", { servers, device_name: $("dname").value });
+  const r = await P.call("save", { servers, routes:{wifi:$("route-wifi").value,cell:$("route-cell").value,vpn:$("route-vpn").value}, device_name: $("dname").value });
   toast(r.ok ? "Сохранено" : r.error); render();
-};
-$("tls-reset").onclick = async () => {
-  if (!confirm("Сбросить закреплённый сертификат активного сервера? Делайте это только если вы проверили новый сертификат на самом сервере.")) return;
-  const r = await P.call("tls_reset_pin");
-  toast(r.ok ? "Закрепление сброшено. Следующее подключение запросит новый сертификат." : (r.error || "Не удалось сбросить"));
-  render();
 };
 $("push").onchange = () => P.call("save", { persistent_push: $("push").checked });
 $("rdev").onchange = () => P.call("save", { report_device: $("rdev").checked });
@@ -358,8 +381,78 @@ $("rscreen").onchange = async () => {
 };
 $("open-cam").onclick = () => P.call("open_camera");
 // ── саб-сервер ──
-const SUB_DS = [["tasks", "✅ Задачи"], ["shopping", "🛒 Покупки"], ["calendar", "📅 Календарь"], ["notes", "📝 Заметки"], ["wallet", "💳 Траты"]];
+const SUB_DS = [["tasks", "✅ Задачи"], ["shopping", "🛒 Покупки"], ["calendar", "📅 Календарь"], ["notes", "📝 Заметки"], ["wallet", "💳 Кошелёк"], ["inventory", "📦 Где вещи"], ["jobs","💼 Вакансии"], ["kufar","🏠 Kufar"]];
+let replicaTimer, replicaUntil=0, replicaBusy=false;
+const stampReplica=ts=>ts?new Date(ts).toLocaleString("ru-RU",{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"}):"нет данных";
+function drawReplica(x){
+  const progress=$("replica-progress");
+  const phase=(x.phase||"").split(" · ").map(k=>SUB_DS.find(r=>r[0]===k)?.[1]||k).join(" · ");
+  $("replica-status").textContent=!st.sub_enabled?"Саб-сервер выключен":phase||"Данные телефона";
+  progress.value=x.progress||0;
+  progress.hidden=!x.running;
+  $("replica-hint").textContent=x.error||`Последний обмен · ${stampReplica(x.last_sync*1000)}   /   В очереди ${x.dirty||0}`;
+  $("replica-rows").replaceChildren();
+  for(const ds of x.datasets||[]){
+    const box=document.createElement("div");
+    box.style.cssText="padding:10px 0;border-bottom:1px solid var(--line);font-size:13px";
+    const title=document.createElement("b");
+    title.textContent=(SUB_DS.find(r=>r[0]===ds.name)?.[1]||ds.name)+" · "+ds.count;
+    const sub=document.createElement("div");
+    sub.className="muted";
+    sub.textContent=(ds.available?(ds.read_only?"Просмотр":"Двусторонний обмен"):"Нет доступа или модуль выключен")+" · "+stampReplica(ds.refreshed*1000)+(ds.dirty?" · ждут "+ds.dirty:"");
+    if(ds.details)sub.textContent+=" · "+ds.details;
+    box.append(title,sub);$("replica-rows").append(box);
+  }
+  const issues=x.conflicts||[];
+  $("replica-conflicts").hidden=!issues.length;
+  $("conflict-count").textContent="Расхождения · "+issues.length;
+  $("conflict-log").replaceChildren();
+  for(const entry of issues){
+    const row=document.createElement("details"),summary=document.createElement("summary");
+    summary.textContent=stampReplica(entry.time)+" · "+(entry.title||entry.dataset);
+    row.append(summary);
+    for(const [name,value] of [["Телефон",entry.phone],["Итог",entry.merged]]){
+      const p=document.createElement("p");p.style.overflowWrap="anywhere";
+      let body=value;try{const data=JSON.parse(value);body=Object.entries(data).filter(([k,v])=>v!==null&&v!=="").map(([k,v])=>k+" · "+v).join(" / ")}catch(_){}
+      p.textContent=name+" — "+body;row.append(p);
+    }
+    $("conflict-log").append(row);
+  }
+  $("sub-sync").disabled=!!x.running||!st.sub_enabled;
+  $("replica-save").disabled=!!x.running||replicaBusy||!st.sub_enabled;
+  $("replica-backups").replaceChildren();
+  for(const f of x.backups||[]){
+    const btn=document.createElement("button");
+    btn.className="btn";btn.style.cssText="margin-top:8px;width:100%;text-align:left";
+    const type=f.id.startsWith("auto-")?"Авто":f.id.startsWith("undo-")?"До восстановления":"Вручную";
+    btn.textContent=type+" · "+stampReplica(f.time)+" · "+Math.ceil(f.bytes/1024)+" КБ  ↩";
+    btn.disabled=!!x.running||replicaBusy||!st.sub_enabled;
+    btn.onclick=()=>{if(confirm("Вернуть локальные данные за "+stampReplica(f.time)+"? Будет сохранена копия текущего состояния. Очередь останется без изменений. Следующий обмен обновит данные с ПК."))backupTask("replica_restore",f.id)};
+    $("replica-backups").append(btn);
+  }
+  clearTimeout(replicaTimer);
+  if(x.running||Date.now()<replicaUntil)replicaTimer=setTimeout(refreshReplica,1100);
+}
+async function refreshReplica(){
+ const x=await P.call("sub_state");
+ if(x.ok)drawReplica(x);else $("replica-status").textContent=x.error||"Ошибка";
+}
+async function backupTask(method,id){
+ if(replicaBusy)return;
+ replicaBusy=true;
+ try{
+  $("replica-save").disabled=true;
+  const r=await P.call(method,{id});
+  toast(r.ok?(id?"Копия восстановлена. Старая очередь пропущена: "+r.skipped:"Копия создана"):r.error||"Ошибка копии");
+ }finally{replicaBusy=false;renderSub()}
+}
+$("conflict-clear").onclick=async()=>{if(confirm("Убрать журнал расхождений с телефона?")){await P.call("replica_clear_log");refreshReplica()}};
+$("replica-save").onclick=()=>backupTask("replica_backup");
+$("replica-auto").onchange=()=>subSave({replica_backup:$("replica-auto").checked});
+$("replica-remind").onchange=()=>subSave({replica_reminders:$("replica-remind").checked});
 function renderSub() {
+  $("replica-auto").checked=st.replica_backup!==false;
+  $("replica-remind").checked=!!st.replica_reminders;
   $("sub-en").checked = !!st.sub_enabled; $("sub-level").value = String(st.sub_level || 2); $("sub-win").value = st.sub_window || 30;
   const on = new Set(st.sub_datasets || []);
   $("sub-ds").innerHTML = SUB_DS.map(([k, l]) => `<label class="chip"><input type="checkbox" data-sds="${k}"${on.has(k) ? " checked" : ""}> ${l}</label>`).join("");
@@ -369,7 +462,8 @@ function renderSub() {
   P.call("sub_state").then(r => {
     const x = r || {};
     $("sub-st").textContent = !st.sub_enabled ? "Выключен — без сети откроется простой офлайн-экран" :
-      (x.server_online ? "🟢 " + (x.server_name || "сервер на связи") : "⚪ основной сервер не на связи") + (x.last_sync ? " · синхр. " + new Date(x.last_sync * 1000).toLocaleString("ru-RU") : " · ещё не синхронизировался") + (x.dirty ? ` · не отправлено: ${x.dirty}` : "") + (x.error ? " · ⚠ " + x.error : "");
+      (x.server_online ? "🟢 " + (x.server_name || "сервер на связи") : "Статус связи не подтверждён") + (x.last_sync ? " · синхр. " + new Date(x.last_sync * 1000).toLocaleString("ru-RU") : " · ещё не синхронизировался") + (x.dirty ? ` · не отправлено: ${x.dirty}` : "") + (x.error ? " · ⚠ " + x.error : "");
+    drawReplica(x);
     $("m-count").textContent = `На телефоне: ${x.media || 0} файлов`;
   }).catch(() => {});
 }
@@ -381,7 +475,7 @@ $("sub-ds").onchange = () => subSave({ sub_datasets: [...document.querySelectorA
 $("sub-lan").onchange = () => subSave({ sub_lan: $("sub-lan").checked });
 $("m-auto").onchange = () => subSave({ media_auto_cache: $("m-auto").checked });
 $("m-mb").onchange = () => subSave({ media_cache_mb: +$("m-mb").value });
-$("sub-sync").onclick = () => { toast("🔄 Синхронизирую…"); P.call("sub_sync"); setTimeout(renderSub, 5000); };
+$("sub-sync").onclick = () => { toast("🔄 Синхронизирую…"); replicaUntil=Date.now()+15000;P.call("sub_sync");setTimeout(refreshReplica,350); };
 $("sub-open").onclick = () => P.call("sub_open");
 renderSub();
 $("cam-name").onchange = () => P.call("save", { camera_name: $("cam-name").value });

@@ -22,23 +22,65 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Ключ подписи из секретов
+      - name: Проверка ключей
+        id: keys
         env:
           SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
         run: |
-          if [ -n "$SIGNING_KEYSTORE_B64" ]; then
-            echo "$SIGNING_KEYSTORE_B64" | base64 -d > app/release.jks
-            echo "Подпись: ключ из секретов"
+          set -eu
+          chmod +x gradlew
+          if [[ -n "$SIGNING_KEYSTORE_B64" && -n "$SIGNING_PASSWORD" ]]; then
+            umask 077
+            printf '%s' "$SIGNING_KEYSTORE_B64" | base64 --decode > app/release.jks
+            keytool -list -keystore app/release.jks -alias swds -storepass:env SIGNING_PASSWORD >/dev/null
+            echo "primary=yes" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$SIGNING_KEYSTORE_B64" || -n "$SIGNING_PASSWORD" ]]; then
+            echo "::error::Отсутствует один из двух секретов подписи"
+            exit 1
           else
-            echo "::warning::Секреты SIGNING_KEYSTORE_B64/SIGNING_PASSWORD не заданы — APK подписан запасным ключом"
+            echo "::warning::Нет секретов подписи. Доступен только резервный APK в артефактах."
+            echo "primary=no" >> "$GITHUB_OUTPUT"
           fi
+          V="$(cut -d= -f2 < version.properties).$GITHUB_RUN_NUMBER"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
 
-      - name: Сборка
+      - name: Резервный APK
+        env:
+          SWDS_FORCE_FALLBACK: "1"
+        run: |
+          set -eo pipefail
+          ./gradlew --no-daemon assembleRelease 2>&1 | tee build.log
+          cp app/build/outputs/apk/release/app-release.apk "SWDS-Pocket-${{ steps.keys.outputs.version }}-fallback.apk"
+
+      - name: Основной APK
+        if: steps.keys.outputs.primary == 'yes'
         env:
           SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
         run: |
-          set -o pipefail
-          ./gradlew --no-daemon assembleRelease 2>&1 | tee build.log
+          set -eo pipefail
+          ./gradlew --no-daemon clean assembleRelease 2>&1 | tee -a build.log
+          cp app/build/outputs/apk/release/app-release.apk "SWDS-Pocket-${{ steps.keys.outputs.version }}.apk"
+
+      - name: Проверка подписи каждого APK
+        run: |
+          set -eo pipefail
+          SIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          for apk in SWDS-Pocket-*.apk; do
+            "$SIGNER" verify --print-certs "$apk" | tee "$apk.txt"
+            digest=$(awk '/Signer #1 certificate SHA-256 digest:/ {print $NF; exit}' "$apk.txt")
+            test -n "$digest"
+            fallback=0386df058c38a1273000e6ca5c9a8f5bd17b3dbeb04db0bd53a358f39351e621
+            if [[ "$apk" == *-fallback.apk ]]; then
+              test "$digest" = "$fallback"
+            else
+              test "$digest" != "$fallback"
+            fi
+          done
+
+      - name: Удалить временный ключ
+        if: always()
+        run: rm -f app/release.jks
 
       - name: Ошибки сборки → комментарий к коммиту
         if: failure()
@@ -53,24 +95,17 @@ jobs:
           } > report.md
           gh api repos/${{ github.repository }}/commits/${{ github.sha }}/comments -F body=@report.md || true
 
-      - name: Имя файла
-        id: apk
-        run: |
-          V=$(grep -m1 version version.properties | cut -d= -f2).${GITHUB_RUN_NUMBER}
-          cp app/build/outputs/apk/release/app-release.apk "SWDS-Pocket-$V.apk"
-          echo "version=$V" >> "$GITHUB_OUTPUT"
-          echo "file=SWDS-Pocket-$V.apk" >> "$GITHUB_OUTPUT"
-
       - uses: actions/upload-artifact@v4
         with:
-          name: SWDS-Pocket-${{ steps.apk.outputs.version }}
-          path: ${{ steps.apk.outputs.file }}
+          name: SWDS-Pocket-${{ steps.keys.outputs.version }}
+          path: SWDS-Pocket-*.apk
+          if-no-files-found: error
 
       - name: Релиз
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: steps.keys.outputs.primary == 'yes' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ steps.apk.outputs.version }}
-          name: SWDS Pocket ${{ steps.apk.outputs.version }}
-          files: ${{ steps.apk.outputs.file }}
+          tag_name: v${{ steps.keys.outputs.version }}
+          name: SWDS Pocket ${{ steps.keys.outputs.version }}
+          files: SWDS-Pocket-${{ steps.keys.outputs.version }}.apk
           make_latest: true

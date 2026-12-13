@@ -132,6 +132,7 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
         private val NET = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
 
         fun schedule(ctx: Context) {
+            ReplicaReminders.schedule(ctx)
             val req = PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES)
                 .setConstraints(NET).setInputData(workDataOf("what" to "all")).build()
             WorkManager.getInstance(ctx).enqueueUniquePeriodicWork("swds_periodic", ExistingPeriodicWorkPolicy.UPDATE, req)

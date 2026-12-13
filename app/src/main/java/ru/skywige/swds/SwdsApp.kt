@@ -10,6 +10,6 @@ class SwdsApp : Application() {
         if (Prefs(this).paired) {
             runCatching { SyncWorker.schedule(this) }
         }
-        if (Prefs(this).subEnabled) runCatching { LocalServer.start(this) }      // саб-сервер: офлайн-приложение на 127.0.0.1
+        if (Prefs(this).paired && Prefs(this).subEnabled) Thread { runCatching { LocalServer.start(this) } }.start()      // саб-сервер: офлайн-приложение на 127.0.0.1
     }
 }

@@ -23,9 +23,21 @@ const cur = ex.current;
 const row = (w, on) => `<div class="w ${on ? "on" : ""}" data-id="${esc(w.id)}">
   <span class="ic">${esc(w.icon || "🧩")}</span><div class="t"><b>${esc(w.name)}</b><small>${esc(w.description || "")}</small></div></div>`;
 
+const localWidgets=[
+ ["jobs","💼","Вакансии","Последние вакансии, зарплата и город"],
+ ["kufar","🏠","Kufar","Последние предложения, адрес и цена без скачивания фото"],
+ ["wallet","💳","Кошелёк","Остатки и траты сегодня. Суммы будут видны на рабочем столе."],
+ ["expense","＋","Быстрый расход","Открыть ввод суммы и категории"],
+ ["calendar","📆","До события","Обратный отсчёт по календарю"],
+ ["inventory","📦","Вне дома","Где и у кого лежат вещи"],
+ ["shopping","🛒","Купить","Нажми на товар, чтобы отметить покупку"],
+ ["sync","↻","Связь","Последний обмен, очередь и уведомления"],
+ ["stack","▤","Стопка","События, вещи, покупки и связь на одном месте"]
+].map(([id,icon,name,description])=>({id:"local:"+id,kind:"phone",icon,name,description}));
 function drawList(ws) {
-  const b = ws.filter(w => w.kind === "builtin"), d = ws.filter(w => w.kind !== "builtin");
-  $("list").innerHTML = `<div class="card"><h2>Встроенные</h2>${b.map(w => row(w, cur && cur.wid === w.id)).join("")}</div>` +
+  ws=localWidgets.concat(ws.filter(x=>!String(x.id).startsWith("local:")));
+  const b = ws.filter(w => w.kind === "builtin"), d = ws.filter(w => !["phone","builtin"].includes(w.kind));
+  $("list").innerHTML = `<div class="card"><h2>На телефоне · офлайн</h2>${localWidgets.map(w=>row(w,cur&&cur.wid===w.id)).join("")}</div><div class="card"><h2>Встроенные</h2>${b.map(w => row(w, cur && cur.wid === w.id)).join("")}</div>` +
     (d.length ? `<div class="card"><h2>Виджеты SWDS Desktop</h2>${d.map(w => row(w, cur && cur.wid === w.id)).join("")}</div>` : "");
   document.querySelectorAll(".w").forEach(el => el.onclick = async () => {
     const w = ws.find(x => x.id === el.dataset.id);
@@ -65,11 +77,11 @@ function drawButtons() {
 (async () => {
   if (ex.kind === "button") return drawButtons();
   const cached = ((st.hello || {}).catalog) || [];
-  if (cached.length) drawList(cached);
+  drawList(cached);
   const r = await P.call("widgets");
   if (r.ok) drawList(r.widgets || []);
-  else if (!cached.length) $("list").innerHTML = `<div class="card"><div class="err">${esc(r.error || "Нет связи с SWDS")}</div>
-    <p class="muted">Сначала привяжите телефон к SWDS в приложении.</p></div>`;
+  else if (!cached.length) $("list").insertAdjacentHTML("beforeend", `<div class="card"><div class="err">${esc(r.error || "Нет связи с SWDS")}</div>
+    <p class="muted">Сначала привяжите телефон к SWDS в приложении.</p></div>`);
 })();
 $("close").onclick = () => P.call("close");
 </script>

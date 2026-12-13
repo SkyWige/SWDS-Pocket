@@ -22,7 +22,7 @@ object Actions {
     /** Выполнить команду; onDone вызывается в фоновом потоке. */
     fun run(ctx: Context, command: String, args: JSONObject, okToast: String? = null, onDone: ((Boolean) -> Unit)? = null) {
         val app = ctx.applicationContext
-        val accepted = PocketExecutors.execute("action-$command") {
+        Thread {
             var ok = false
             try {
                 val r = Api.execute(app, command, args)
@@ -36,17 +36,43 @@ object Actions {
                 } else Events.toast(app, "⚠ " + (e.message ?: "Ошибка"))
             }
             onDone?.invoke(ok)
-        }
-        if (!accepted) {
-            Events.toast(app, "⚠ Слишком много фоновых операций. Повторите позже.")
-            onDone?.invoke(false)
-        }
+        }.start()
     }
 
     /** Действие строки виджета / быстрой кнопки: {command,args,confirm,toast} | {url} | {open} | {input} | {sync} | {pick} */
     fun perform(act: Activity, a: JSONObject, widgetId: Int = -1) {
         val ctx = act.applicationContext
         when {
+            a.optBoolean("pocket_next") && widgetId >= 0 -> {
+                val p=Prefs(ctx)
+                val conf=p.widgetFor(widgetId)?:return
+                if(conf.optString("wid")!="local:stack")return
+                conf.put("page",(conf.optInt("page")+1)%4)
+                p.setWidget(widgetId,conf)
+                PocketWidgets.refresh(ctx)
+            }
+            a.has("pocket_bought") && widgetId >= 0 -> {
+                val p=Prefs(ctx)
+                if(!p.paired || !p.subEnabled || "shopping" !in p.subDatasets ||
+                    p.widgetFor(widgetId)?.optString("wid") !in setOf("local:shopping","local:stack")) return
+                Thread {
+                    runCatching {
+                        val store=LocalStore.get(ctx)
+                        check(store.canWrite("shopping"))
+                        val uid=a.getString("pocket_bought")
+                        synchronized(store){
+                            val record=store.get("shopping",uid)?:return@synchronized
+                            if(record.optBoolean("deleted"))return@synchronized
+                            val data=JSONObject(record.getString("data"))
+                            if(data.optInt("done")!=0)return@synchronized
+                            data.put("done",1).put("done_at",java.time.LocalDateTime.now().toString().take(19).replace('T',' '))
+                            store.upsertLocal("shopping",uid,data,p.subNodeId)
+                        }
+                        PocketWidgets.refresh(ctx)
+                        SubKick.soon(ctx)
+                    }.onFailure { Events.toast(ctx,"Покупка не отмечена") }
+                }.start()
+            }
             a.optBoolean("assist") -> act.startActivity(Intent(act, AssistActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             a.has("input") -> act.startActivity(Intent(act, InputActivity::class.java)
                 .putExtra("mode", "input").putExtra("spec", a.getJSONObject("input").toString())
@@ -88,7 +114,7 @@ class ActionReceiver : BroadcastReceiver() {
                 if (reply != null) body.put("value", reply)
                 else body.put("index", intent.getIntExtra("index", 0)).put("value", intent.getStringExtra("value"))
                 val pending = goAsync()
-                val accepted = PocketExecutors.execute("notification-answer") {
+                Thread {
                     try {
                         val r = Api.post(app, "/modules/mobile/api/answer", body)
                         Notifier.closeAsk(app, pid, if (r.optBoolean("ok")) "✅ Ответ отправлен: ${reply ?: intent.getStringExtra("value")}"
@@ -96,11 +122,7 @@ class ActionReceiver : BroadcastReceiver() {
                     } catch (e: Exception) {
                         Notifier.closeAsk(app, pid, "⚠ Нет связи с SWDS: ответ не отправлен")
                     } finally { pending.finish() }
-                }
-                if (!accepted) {
-                    Notifier.closeAsk(app, pid, "⚠ Приложение занято: ответ не отправлен")
-                    pending.finish()
-                }
+                }.start()
             }
             A_NOTIF_CMD -> {
                 val cmd = intent.getStringExtra("command") ?: return

@@ -131,20 +131,19 @@ class InputActivity : Activity() {
         val opts = p.optJSONArray("options")
         fun answer(body: JSONObject, b: Button) {
             busy(b)
-            val accepted = PocketExecutors.execute("answer-server-question") {
-                val res = runCatching { Api.post(applicationContext, "/modules/mobile/api/answer", body.put("id", pid)) }
+            Thread {
+                val res = runCatching { Api.post(this, "/modules/mobile/api/answer", body.put("id", pid)) }
                 runOnUiThread {
                     val r = res.getOrNull()
                     if (r?.optBoolean("ok") == true) {
                         Notifier.closeAsk(applicationContext, pid, "✅ Ответ отправлен")
                         finish()
                     } else {
-                        Events.toast(applicationContext, "⚠ " + (r?.optString("error") ?: res.exceptionOrNull()?.message ?: "Ошибка"))
+                        Events.toast(this, "⚠ " + (r?.optString("error") ?: res.exceptionOrNull()?.message ?: "Ошибка"))
                         finish()
                     }
                 }
-            }
-            if (!accepted) { Events.toast(this, "Приложение занято. Повторите ответ."); runOnUiThread { b.isEnabled = true; b.text = "Ответить" } }
+            }.start()
         }
         if (opts != null) for (i in 0 until opts.length()) {
             lateinit var b: Button

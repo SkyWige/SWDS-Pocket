@@ -218,5 +218,11 @@ object Notifier {
             .setOngoing(true).setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setContentIntent(openIntent(ctx, null, 1))
+            .addAction(R.drawable.ic_stat, "Панель", PendingIntent.getActivity(ctx, 21001,
+                Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra("pocket_controls",true), pendingFlags()))
+            .addAction(R.drawable.ic_stat, "Пульт", openIntent(ctx, "/modules/mobile/remote",21002))
+            .addAction(R.drawable.ic_stat, "＋ Запись", PendingIntent.getActivity(ctx,21003,
+                Intent(ctx,QuickActivity::class.java).putExtra("mode","note"),pendingFlags()))
             .build()
 }

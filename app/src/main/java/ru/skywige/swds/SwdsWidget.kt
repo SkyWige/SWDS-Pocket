@@ -35,7 +35,7 @@ class SwdsWidget : AppWidgetProvider() {
 
     override fun onDeleted(ctx: Context, ids: IntArray) {
         val p = Prefs(ctx)
-        for (id in ids) p.setWidget(id, null)
+        for (id in ids) { p.setWidget(id, null); p.setWidgetCache(id,"{}") }
     }
 
     override fun onReceive(ctx: Context, intent: Intent) {
@@ -80,7 +80,7 @@ class SwdsWidget : AppWidgetProvider() {
                 render(ctx, appWidgetId); return
             }
             try {
-                val r = Api.get(ctx, "/modules/mobile/api/widget/" + Uri.encode(conf.optString("wid"), ":"), 20000)
+                val r = if(conf.optString("wid").startsWith("local:")) PocketWidgets.build(ctx,conf) else Api.get(ctx, "/modules/mobile/api/widget/" + Uri.encode(conf.optString("wid"), ":"), 20000)
                 r.put("fetched", System.currentTimeMillis())
                 p.setWidgetCache(appWidgetId, r.toString())
             } catch (e: Exception) {

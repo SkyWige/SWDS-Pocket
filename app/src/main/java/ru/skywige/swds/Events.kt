@@ -39,7 +39,6 @@ object Events {
             }
         }
         val app = ctx.applicationContext
-        runCatching { ActivityLog.record(app, e) }
         try {
             when (e.optString("kind")) {
                 "hello" -> {
