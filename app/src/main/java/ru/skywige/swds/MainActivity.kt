@@ -373,6 +373,18 @@ class MainActivity : Activity() {
 
     /** Открыть страницу SWDS (через вход по токену, если сессии ещё нет). */
     fun open(path: String) {
+        if(path.startsWith("/pocket/center/")){
+            startActivity(Intent(this,PocketCenterActivity::class.java).putExtra("tab",path.substringAfterLast("/")));return
+        }
+        if(path.startsWith("/pocket/item/")){
+            val name=path.removePrefix("/pocket/item/").substringBefore("?")
+            val uid=Uri.parse(path).getQueryParameter("uid").orEmpty()
+            val pref=Prefs(this)
+            if(name in SubSync.DATASETS && pref.subEnabled && name in pref.subDatasets && uid.length in 1..160){
+                clearRecovery();showBrowser();subOffline("?tab=$name&uid="+Uri.encode(uid))
+            }else openTarget("#sub")
+            return
+        }
         if (path == "/pocket/home") { home(); return }
         if (path == "/pocket/sync") { openTarget("#sub"); return }
         if (path.startsWith("/pocket/local/") || path.startsWith("/pocket/new/")) {
@@ -755,7 +767,7 @@ class MainActivity : Activity() {
         recovery = Recovery(path, canReturn && android.os.SystemClock.elapsedRealtime() - lastAutoReturn >= 30000L)
         connection.text = "Восстанавливаем связь…  ·  Повторить"
         connection.visibility = View.VISIBLE
-        if (!subOffline()) web.loadUrl("file:///android_asset/offline.html#auto")
+        if (!subOffline(Recovery.localQuery(path,Prefs(this).subDatasets))) web.loadUrl("file:///android_asset/offline.html#auto")
         scheduleProbe(600)
     }
 

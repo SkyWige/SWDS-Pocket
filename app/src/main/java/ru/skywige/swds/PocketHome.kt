@@ -77,7 +77,7 @@ internal class PocketHome(private val host: MainActivity, private val go: (Strin
                 val store=LocalStore.get(app)
                 for(key in allowed.filter { it in titles }){
                     val arr=store.list(key)
-                    rows[key]=(0 until arr.length()).map { arr.getJSONObject(it).getJSONObject("data") }
+                    rows[key]=(0 until arr.length()).map { arr.getJSONObject(it).let { rec->rec.getJSONObject("data").put("_uid",rec.optString("uid")) } }
                 }
                 if("wallet" in allowed){
                     val accounts=store.meta("snapshot:wallet")?.let { JSONObject(it).optJSONArray("accounts") }
@@ -93,7 +93,7 @@ internal class PocketHome(private val host: MainActivity, private val go: (Strin
             }.getOrElse { "Не удалось открыть копию · Проверить" }
             host.runOnUiThread {
                 if(seq==epoch && !host.isDestroyed && visibility==View.VISIBLE){
-                    data.putAll(rows);balance=money;statusText=status
+                    data.clear();data.putAll(rows);balance=money;statusText=status
                     if(!editing && findFocus() !is EditText)drawPage()
                 }
             }
@@ -208,6 +208,11 @@ internal class PocketHome(private val host: MainActivity, private val go: (Strin
         actions.addView(action("Открыть SWDS"){go("/")},cell())
         actions.addView(action("Синхронизация"){go("#sub")},cell())
         grid.addView(actions)
+        val center=row()
+        center.addView(action("Мой день"){go("/pocket/center/day")},cell())
+        center.addView(action("События"){go("/pocket/center/feed")},cell())
+        center.addView(action("Помощь"){go("/pocket/center/help")},cell())
+        grid.addView(center)
         val ids=selected
         if(!editing && adaptive && !config.contains("cards")){
             val first=when(h){in 5..10->"calendar";in 11..16->"tasks";else->"wallet"}
@@ -237,12 +242,12 @@ internal class PocketHome(private val host: MainActivity, private val go: (Strin
                 query.postDelayed({
                     if (seq!=searchSeq || query.text.toString().trim()!=q) return@postDelayed
                     Thread({
-                    val matches=snapshot.flatMap{(key,items)->items.asSequence().filter{it.toString().contains(q,true)}
-                        .take(10).map{key to summary(key,it)}.toList()}
+                    val matches=snapshot.flatMap{(key,items)->items.asSequence().filter{entry->entry.keys().asSequence().any{f->f!="_uid" && entry.optString(f).contains(q,true)}}
+                        .take(10).map{Triple(key,summary(key,it),it.optString("_uid"))}.toList()}
                     host.runOnUiThread {
                         if(seq==searchSeq && !host.isDestroyed && query.text.toString().trim()==q){
                             if(matches.isEmpty())result.addView(label("Совпадений нет",15,pal.muted))
-                            matches.forEach{(key,t)->result.addView(action(titles[key]+" · "+t.take(75)){go("local:$key")},full())}
+                            matches.forEach{(key,t,uid)->result.addView(action(titles[key]+" · "+t.take(75)){go("/pocket/item/$key?uid="+android.net.Uri.encode(uid))},full())}
                         }
                     }
                 },"pocket-search").start()

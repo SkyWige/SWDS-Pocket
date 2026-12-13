@@ -144,6 +144,7 @@ class PushService : Service() {
     }
 
     private fun stream() {
+        val binding=Prefs(this).token
         val after = Prefs(this).lastQueueId
         Api.withServer(this, "/modules/mobile/api/stream?after=$after", "GET", 10000, 75000) { c ->
             if (!running || synchronized(wake) { reconnectPending }) return@withServer
@@ -164,6 +165,7 @@ class PushService : Service() {
                     val data = StringBuilder()
                     while (running) {
                         val line = r.readLine() ?: break
+                        if(binding!=Prefs(this).token)break
                         when {
                             line.isEmpty() -> {
                                 if (data.isNotEmpty()) {

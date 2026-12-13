@@ -88,7 +88,15 @@ object Notifier {
     fun show(ctx: Context, n: JSONObject) {
         // номера 1…9 заняты служебными уведомлениями (связь, файлы, буфер обмена, сводка) — уведомления
         // сервера идут в своём диапазоне, иначе событие №1 подменило бы «На связи с SWDS»
-        val qid = notifId(n.optLong("id", System.currentTimeMillis()))
+        val opt=PocketJournal.prefs(ctx)
+        val mode=PocketJournal.delivery(ctx,n)
+        val owner=Prefs(ctx).replicaId
+        val recorded=runCatching { PocketJournal.record(ctx,n,mode,owner) }.isSuccess
+        if(owner!=Prefs(ctx).replicaId || (mode=="archive" && recorded))return
+        val group=n.optString("group").take(100)
+        val progress=if(group.isBlank())-1 else PocketRules.progress(n.optInt("progress",-1))
+        val qid = if(progress>=0) 3000000+((owner+group).hashCode() and 0xfffff)
+            else notifId(n.optLong("id", System.currentTimeMillis()))
         val level = n.optString("level", "info")
         val ch = when (level) { "critical" -> CH_ALERT; "warning" -> CH_WARN; else -> CH_INFO }
         val title = n.optString("title", "SWDS")
@@ -104,27 +112,32 @@ object Notifier {
                 "critical" -> 0xFFEF4444.toInt(); "warning" -> 0xFFF59E0B.toInt(); "success" -> 0xFF10B981.toInt()
                 else -> pal.accent
             })
-            .setContentIntent(openIntent(ctx, n.optString("url").ifEmpty { null }, qid))
+            .setContentIntent(openIntent(ctx, n.optString("url").ifEmpty { "/pocket/center/feed" }, qid))
             .setWhen((n.optDouble("ts", n.optDouble("created", 0.0)) * 1000).toLong().takeIf { it > 0 } ?: System.currentTimeMillis())
             .setShowWhen(true)
-            .setGroup("swds_notifications")
+            .setVisibility(if(opt.getBoolean("private",true))NotificationCompat.VISIBILITY_SECRET else NotificationCompat.VISIBILITY_PRIVATE)
+            .setSubText(PocketJournal.source(n))
             .setPriority(when (level) { "critical", "warning" -> NotificationCompat.PRIORITY_HIGH; else -> NotificationCompat.PRIORITY_DEFAULT })
             .setCategory(if (level == "critical") NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_MESSAGE)
-        if (n.optBoolean("silent")) b.setSilent(true)
+        if(opt.getBoolean("grouped",true))b.setGroup("swds_notifications")
+        if(progress>=0){
+            b.setOnlyAlertOnce(true).setProgress(100,progress,false).setContentInfo("$progress%")
+        }
+        if (mode!="normal") b.setSilent(true)
         val acts = n.optJSONArray("actions") ?: JSONArray()
         for (i in 0 until minOf(3, acts.length())) {
             val a = acts.optJSONObject(i) ?: continue
             val pi: PendingIntent = if (a.optString("command").isNotEmpty()) {
-                val it = Intent(ctx, ActionReceiver::class.java).setAction(ActionReceiver.A_NOTIF_CMD)
-                    .putExtra("command", a.optString("command"))
-                    .putExtra("args", (a.optJSONObject("args") ?: JSONObject()).toString())
-                    .putExtra("notif_id", qid)
-                PendingIntent.getBroadcast(ctx, qid * 10 + i, it, pendingFlags())
+                val question=a.optString("confirm").ifBlank{"Выполнить «"+a.optString("title",a.optString("command"))+"» на сервере?"}
+                val spec=JSONObject().put("command",a.getString("command")).put("args",a.optJSONObject("args")?:JSONObject())
+                    .put("confirm",question).put("owner",owner).put("notification",qid)
+                val confirm=Intent(ctx,InputActivity::class.java).putExtra("mode","confirm").putExtra("spec",spec.toString())
+                PendingIntent.getActivity(ctx,qid*10+i,confirm,pendingFlags())
             } else openIntent(ctx, a.optString("url"), qid * 10 + i)
             b.addAction(0, a.optString("title", "Открыть"), pi)
         }
         post(ctx, qid, b.build())
-        summary(ctx)
+        if(opt.getBoolean("grouped",true))summary(ctx) else cancel(ctx,9)
     }
 
     private fun summary(ctx: Context) {
@@ -133,7 +146,7 @@ object Notifier {
             .setSmallIcon(R.drawable.ic_stat)
             .setGroup("swds_notifications").setGroupSummary(true)
             .setAutoCancel(true).setSilent(true)
-            .setContentIntent(openIntent(ctx, "/modules/notifications/window", 9))
+            .setContentIntent(openIntent(ctx, "/pocket/center/feed", 9))
             .build()
         post(ctx, 9, s)
     }
@@ -164,17 +177,21 @@ object Notifier {
             .setAutoCancel(false)
             .setContentIntent(PendingIntent.getActivity(ctx, nid, open, pendingFlags()))
         val exp = (p.optDouble("expires", 0.0) * 1000).toLong()
-        if (exp > System.currentTimeMillis()) b.setTimeoutAfter(exp - System.currentTimeMillis())
+        if(exp>0){
+            val remaining=exp-System.currentTimeMillis()
+            if(remaining<=0)return
+            b.setTimeoutAfter(remaining)
+        }
         val shown = if (p.optBoolean("allow_text") && opts.length() > 2) 2 else minOf(3, opts.length())
         for (i in 0 until shown) {
             val it = Intent(ctx, ActionReceiver::class.java).setAction(ActionReceiver.A_ANSWER)
-                .putExtra("pid", pid).putExtra("index", i).putExtra("value", opts.optString(i)).putExtra("notif_id", nid)
+                .putExtra("owner",Prefs(ctx).replicaId).putExtra("pid", pid).putExtra("index", i).putExtra("value", opts.optString(i)).putExtra("notif_id", nid)
             b.addAction(0, opts.optString(i), PendingIntent.getBroadcast(ctx, nid + i + 1, it, pendingFlags()))
         }
         if (p.optBoolean("allow_text")) {
             val ri = RemoteInput.Builder(KEY_REPLY).setLabel("Ваш ответ").build()
             val it = Intent(ctx, ActionReceiver::class.java).setAction(ActionReceiver.A_ANSWER)
-                .putExtra("pid", pid).putExtra("notif_id", nid)
+                .putExtra("owner",Prefs(ctx).replicaId).putExtra("pid", pid).putExtra("notif_id", nid)
             val pi = PendingIntent.getBroadcast(ctx, nid + 9, it, pendingFlags(mutable = true))
             b.addAction(NotificationCompat.Action.Builder(0, "Ответить", pi).addRemoteInput(ri).build())
         }
@@ -210,19 +227,30 @@ object Notifier {
         post(ctx, id, b.build())
     }
 
-    fun service(ctx: Context, text: String): android.app.Notification =
-        NotificationCompat.Builder(ctx, CH_SERVICE)
+    fun service(ctx: Context, text: String): android.app.Notification {
+        val buttons=PocketJournal.prefs(ctx).getString("buttons","panel,feed,note").orEmpty().split(",").distinct().take(3)
+        val b=NotificationCompat.Builder(ctx,CH_SERVICE)
             .setSmallIcon(R.drawable.ic_stat)
-            .setContentTitle(Prefs(ctx).serverName.ifEmpty { "SWDS" })
+            .setContentTitle(Prefs(ctx).serverName.ifEmpty{"SWDS"})
             .setContentText(text)
             .setOngoing(true).setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_MIN)
-            .setContentIntent(openIntent(ctx, null, 1))
-            .addAction(R.drawable.ic_stat, "Панель", PendingIntent.getActivity(ctx, 21001,
-                Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    .putExtra("pocket_controls",true), pendingFlags()))
-            .addAction(R.drawable.ic_stat, "Пульт", openIntent(ctx, "/modules/mobile/remote",21002))
-            .addAction(R.drawable.ic_stat, "＋ Запись", PendingIntent.getActivity(ctx,21003,
-                Intent(ctx,QuickActivity::class.java).putExtra("mode","note"),pendingFlags()))
-            .build()
+            .setContentIntent(openIntent(ctx,null,1))
+        val paths=mapOf("day" to ("Мой день" to "/pocket/center/day"),"feed" to ("События" to "/pocket/center/feed"),
+            "remote" to ("Пульт" to "/modules/mobile/remote"),"expense" to ("Расход" to "/pocket/new/wallet"),
+            "task" to ("Задача" to "/pocket/new/tasks"),"sync" to ("Обмен" to "/pocket/sync"),
+            "help" to ("Помощь" to "/pocket/center/help"))
+        for((i,key) in buttons.withIndex()){
+            val req=21001+i
+            when(key){
+                "panel"->b.addAction(R.drawable.ic_stat,"Панель",PendingIntent.getActivity(ctx,req,
+                    Intent(ctx,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        .putExtra("pocket_controls",true),pendingFlags()))
+                "note"->b.addAction(R.drawable.ic_stat,"＋ Запись",PendingIntent.getActivity(ctx,req,
+                    Intent(ctx,QuickActivity::class.java).putExtra("mode","note"),pendingFlags()))
+                else->paths[key]?.let{b.addAction(R.drawable.ic_stat,it.first,openIntent(ctx,it.second,req))}
+            }
+        }
+        return b.build()
+    }
 }

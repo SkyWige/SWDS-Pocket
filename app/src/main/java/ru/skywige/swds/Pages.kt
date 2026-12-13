@@ -86,7 +86,7 @@ abstract class LocalPageActivity : Activity() {
             "scan" -> {
                 main.post {
                     waiting[IntentIntegrator.REQUEST_CODE] = id
-                    IntentIntegrator(this).setPrompt("Наведите камеру на QR-код со страницы «Телефон» в SWDS")
+                    IntentIntegrator(this).setPrompt(if(a.optBoolean("inventory"))"Наведите камеру на QR-код вещи или модуля" else "Наведите камеру на QR-код со страницы «Телефон» в SWDS")
                         .setBeepEnabled(false).setOrientationLocked(false)
                         .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE).initiateScan()
                 }
@@ -259,14 +259,14 @@ object Bridge {
                     p.deviceName = name
                     p.serverName = r.optString("server_name", "SWDS")
                     p.serverId = r.optString("server_id")
-                    p.lastQueueId = 0
+                    p.lastQueueId = r.optLong("last_id",0L)
                     r.optString("_localPin").takeIf{it.isNotBlank()}?.let{p.setServerPin(u,it)}
                     p.token = r.getString("token")
                     SubSync.resetStatus()
                 }
                 SwdsWidget.refreshAll(act)
                 // старые уведомления из очереди сервера новому телефону не показываем
-                runCatching { hello(act) }.getOrNull()?.let { p.lastQueueId = it.optLong("last_id", 0) }
+                runCatching { hello(act) }.getOrNull()?.let { if(!r.has("last_id"))p.lastQueueId=maxOf(p.lastQueueId,it.optLong("last_id",0L)) }
                 SyncWorker.schedule(act)
                 PushService.start(act)
                 SyncWorker.now(act, "all")

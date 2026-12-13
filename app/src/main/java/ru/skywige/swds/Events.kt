@@ -20,13 +20,15 @@ object Events {
     fun catchUp(ctx: Context) {
         val p = Prefs(ctx)
         if (!p.paired) return
-        if (p.lastQueueId == 0L) {
-            p.lastQueueId = Api.get(ctx, "/modules/mobile/api/hello").optLong("last_id", 0)
+        val token=p.token
+        if (!p.queueInitialized) {
+            val first=Api.get(ctx, "/modules/mobile/api/hello").optLong("last_id", 0)
+            synchronized(lock){if(token==p.token&&!p.queueInitialized)p.lastQueueId=first}
             return
         }
         val r = Api.get(ctx, "/modules/mobile/api/pending?after=${p.lastQueueId}")
         val items = r.optJSONArray("items") ?: return
-        for (i in 0 until items.length()) items.optJSONObject(i)?.let { handle(ctx, it) }
+        for (i in 0 until items.length()) { if(token!=p.token)return;items.optJSONObject(i)?.let { handle(ctx, it) } }
     }
 
     fun handle(ctx: Context, e: JSONObject) {
@@ -43,7 +45,7 @@ object Events {
             when (e.optString("kind")) {
                 "hello" -> {
                     val last = e.optLong("last_id", 0)
-                    if (p.lastQueueId == 0L && last > 0) p.lastQueueId = last   // первое подключение — старое не показываем
+                    if (!p.queueInitialized && last > 0) p.lastQueueId = last   // первое подключение — старое не показываем
                 }
                 "notification" -> {
                     // слишком старые (телефон был выключен сутки) показываем тихо

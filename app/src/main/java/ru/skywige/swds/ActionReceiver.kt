@@ -20,7 +20,7 @@ object Actions {
     }
 
     /** Выполнить команду; onDone вызывается в фоновом потоке. */
-    fun run(ctx: Context, command: String, args: JSONObject, okToast: String? = null, onDone: ((Boolean) -> Unit)? = null) {
+    fun run(ctx: Context, command: String, args: JSONObject, okToast: String? = null, allowQueue:Boolean=true, onDone: ((Boolean) -> Unit)? = null) {
         val app = ctx.applicationContext
         Thread {
             var ok = false
@@ -29,7 +29,7 @@ object Actions {
                 ok = true
                 Events.toast(app, okToast?.takeIf { it.isNotEmpty() } ?: resultText(r).take(200))
             } catch (e: Exception) {
-                if (OfflineQueue.isOffline(e) && Prefs(app).paired) {
+                if (allowQueue && OfflineQueue.isOffline(e) && Prefs(app).paired) {
                     OfflineQueue.addCommand(app, command, args)
                     ok = true
                     Events.toast(app, "📴 Нет связи с SWDS — выполню, когда появится")
@@ -111,6 +111,8 @@ object Actions {
 class ActionReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         val app = ctx.applicationContext
+        val owner=intent.getStringExtra("owner")
+        if(owner!=null && owner!=Prefs(app).replicaId)return
         when (intent.action) {
             A_RING_STOP -> Ring.stop(app)
             MediaHub.A_MEDIA -> MediaHub.command(app, intent.getStringExtra("cmd") ?: "play_pause")
@@ -135,9 +137,12 @@ class ActionReceiver : BroadcastReceiver() {
             A_NOTIF_CMD -> {
                 val cmd = intent.getStringExtra("command") ?: return
                 val args = runCatching { JSONObject(intent.getStringExtra("args") ?: "{}") }.getOrDefault(JSONObject())
-                Notifier.cancel(app, intent.getIntExtra("notif_id", 0))
-                val pending = goAsync()
-                Actions.run(app, cmd, args) { pending.finish() }
+                val nid=intent.getIntExtra("notif_id",0)
+                val pending=goAsync()
+                Actions.run(app,cmd,args,allowQueue=false){sent->
+                    if(sent)Notifier.cancel(app,nid)
+                    pending.finish()
+                }
             }
         }
     }

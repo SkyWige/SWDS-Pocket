@@ -333,6 +333,23 @@
             android:exported="false"
             android:permission="android.permission.BIND_REMOTEVIEWS" />
 
+        <activity android:name=".PocketCenterActivity" android:exported="false" android:windowSoftInputMode="adjustResize" />
+        <service android:name=".PocketDayTile" android:exported="true" android:icon="@drawable/ic_stat"
+            android:label="Мой день" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+        </service>
+        <service android:name=".PocketFeedTile" android:exported="true" android:icon="@drawable/ic_stat"
+            android:label="События SWDS" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+        </service>
+        <service android:name=".PocketExpenseTile" android:exported="true" android:icon="@drawable/ic_stat"
+            android:label="Расход" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+        </service>
+        <service android:name=".PocketNoteTile" android:exported="true" android:icon="@drawable/ic_stat"
+            android:label="Заметка" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+        </service>
         <service
             android:name=".QuickTile"
             android:exported="true"

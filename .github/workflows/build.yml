@@ -25,6 +25,7 @@ jobs:
       - name: Проверка виджетов и локальной работы
         run: |
           python3 checks/check-sources.py
+          node checks/center-check.js
           node checks/widget-check.js
           node checks/offline-check.js
           python3 checks/restore-sql.py

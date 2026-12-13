@@ -10,6 +10,13 @@ fun main(){
     }
     runCatching{ReplicaScope.runAs("a"){error("network failure")}}
     check(ReplicaScope.accepts("b"))
+    check(PocketRules.inQuiet(0,1380,480))
+    check(!PocketRules.inQuiet(480,1380,480))
+    check(PocketRules.inQuiet(600,600,700))
+    check(!PocketRules.inQuiet(60,0,0))
+    check(PocketRules.delivery("critical",false,true,"archive")=="normal")
+    check(PocketRules.delivery("info",false,true,"normal")=="silent")
+    check(PocketRules.progress(101)==-1 && PocketRules.progress(0)==0)
     val p=ReplicaPolicy
     check(p.identity("server","one","a")==p.identity("server","one","b"))
     check(p.identity("server","one","a")!=p.identity("server","two","a"))

@@ -114,8 +114,12 @@ class InputActivity : Activity() {
         note(spec.optString("confirm"))
         lateinit var ok: Button
         ok = button("Выполнить", primary = true) {
+            if(spec.has("owner")&&spec.optString("owner")!=Prefs(this).replicaId){
+                Events.toast(this,"Изменилась привязка. Команда отменена");finish();return@button
+            }
             busy(ok)
-            Actions.run(this, spec.optString("command"), spec.optJSONObject("args") ?: JSONObject(), spec.optString("toast")) {
+            Actions.run(this,spec.optString("command"),spec.optJSONObject("args")?:JSONObject(),spec.optString("toast"),allowQueue=false){sent->
+                if(sent && spec.has("notification"))Notifier.cancel(applicationContext,spec.optInt("notification"))
                 runOnUiThread { finish() }
                 val wid = intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, -1)
                 if (wid >= 0) SwdsWidget.fetch(applicationContext, wid)

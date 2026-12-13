@@ -127,6 +127,7 @@ class Prefs(ctx: Context) {
         get() = sp.getString("server_name", "SWDS") ?: "SWDS"
         set(v) = sp.edit().putString("server_name", v).apply()
 
+    val queueInitialized:Boolean get()=sp.contains("last_queue_id")
     var lastQueueId: Long
         get() = sp.getLong("last_queue_id", 0L)
         set(v) = sp.edit().putLong("last_queue_id", v).apply()

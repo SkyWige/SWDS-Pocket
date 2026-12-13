@@ -21,6 +21,10 @@ class QuickTile : TileService() {
 
     override fun onClick() {
         super.onClick()
+        if(isLocked){unlockAndRun { launchCommand() };return}
+        launchCommand()
+    }
+    private fun launchCommand(){
         val cmd = Prefs(this).tileCommand
         if (cmd?.optBoolean("assist") == true) {
             val a = Intent(this, AssistActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -34,7 +38,7 @@ class QuickTile : TileService() {
         }
         if (cmd != null && cmd.optString("input").isEmpty() && cmd.optString("command").isNotEmpty()) {
             Events.toast(this, "⏳ " + cmd.optString("title"))
-            Actions.run(this, cmd.optString("command"), cmd.optJSONObject("args") ?: JSONObject())
+            Actions.run(this, cmd.optString("command"), cmd.optJSONObject("args") ?: JSONObject(),allowQueue=false)
             return
         }
         val i = Intent(this, InputActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -51,3 +55,30 @@ class QuickTile : TileService() {
         }
     }
 }
+
+abstract class PocketTile(private val path:String,private val code:Int):TileService(){
+    override fun onStartListening(){
+        super.onStartListening()
+        qsTile?.apply{
+            state=if(Prefs(this@PocketTile).paired)Tile.STATE_INACTIVE else Tile.STATE_UNAVAILABLE
+            updateTile()
+        }
+    }
+    override fun onClick(){
+        super.onClick()
+        if(isLocked)unlockAndRun { launchPage() } else launchPage()
+    }
+    @Suppress("DEPRECATION")
+    private fun launchPage(){
+        if(!Prefs(this).paired)return
+        val to=Intent(this,MainActivity::class.java).putExtra("path",path)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        if(Build.VERSION.SDK_INT>=34)startActivityAndCollapse(PendingIntent.getActivity(this,code,to,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+        else startActivityAndCollapse(to)
+    }
+}
+class PocketDayTile:PocketTile("/pocket/center/day",21201)
+class PocketFeedTile:PocketTile("/pocket/center/feed",21202)
+class PocketExpenseTile:PocketTile("/pocket/new/wallet",21203)
+class PocketNoteTile:PocketTile("/pocket/new/notes",21204)

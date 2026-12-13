@@ -110,6 +110,18 @@
         <span style="font-size:22px">${m.media_type === "video" ? "🎬" : "🎵"}</span><div class="tx"><div class="t">${esc(m.title || m.filename)}</div>
         <div class="s">${esc([m.artist, m.album, fmt(m.duration), (m.size / 1048576).toFixed(1) + " МБ"].filter(Boolean).join(" · "))}</div></div></div>`).join("")
       : `<div class="empty"><div class="i">🎵</div>Скачайте музыку или видео в медиатеке SWDS: ⋮ → «На телефон»</div>`);
+    if(r.items.length){
+      const f=document.createElement("input");f.type="search";f.placeholder="Трек, альбом, исполнитель или файл";
+      f.style.cssText="width:100%;padding:13px;border-radius:14px;background:var(--surface);color:inherit;border:1px solid var(--line);margin:8px 0";
+      f.oninput=()=>{
+        const q=f.value.toLowerCase().trim();
+        for(const row of $("main").querySelectorAll("[data-mi]")){
+          const x=r.items[Number(row.dataset.mi)];
+          row.style.display=[x.title,x.album,x.artist,x.filename].join(" ").toLowerCase().includes(q)?"":"none";
+        }
+      };
+      $("main").prepend(f);
+    }
     let cur = -1;
     const play = (i) => {
       const m = r.items[i]; if (!m) return; cur = i;
@@ -167,7 +179,13 @@
       }
       $("sheet-save").style.display=$("sheet-del").style.display="none";$("sheet").classList.add("on");return;
     }
-    if(ds.readOnly){toast("Доступен просмотр. Проверь синхронизацию и права на ПК.");return;}
+    if(ds.readOnly){
+      const d=rec.data;
+      $("sheet-h").textContent=ds.line?.(d)||d.title||d.name||"Запись";
+      const names={brand:"Марка",model:"Модель",location:"Место",holder:"У кого",warranty_until:"Гарантия до",note:"Примечание",body:"Текст",amount:"Сумма",category:"Категория",account:"Счёт",tx_date:"Дата",event_date:"Дата",due_date:"Срок",description:"Описание"};
+      $("sheet-body").innerHTML=Object.entries(names).filter(([k])=>d[k]!=null && d[k]!=="").map(([k,n])=>`<p style="white-space:pre-wrap;overflow-wrap:anywhere"><b>${n}</b><br>${esc(d[k])}</p>`).join("")||esc(ds.sub?.(d)||"Без подробностей");
+      $("sheet-save").style.display=$("sheet-del").style.display="none";$("sheet").classList.add("on");return;
+    }
     if (e.target.closest("[data-toggle]")) {
       await api("POST", "/records/" + S.tab, { uid: rec.uid, data: Object.assign({}, rec.data, ds.toggle(rec.data)) });
       return refresh();
@@ -222,7 +240,23 @@
   };
   async function refresh() { await loadState(); await loadList(); }
   const dest = new URLSearchParams(location.search);
-  if (Object.hasOwnProperty.call(DS,dest.get("tab"))) S.tab = dest.get("tab");
-  refresh().then(()=>{if(dest.get("new")==="1" && DS[S.tab] && S.tab===dest.get("tab")) openSheet(null)}).catch(e=>toast(e.message));
+  if (["media","mods"].includes(dest.get("tab")) || Object.hasOwnProperty.call(DS,dest.get("tab"))) S.tab = dest.get("tab");
+  refresh().then(()=>{
+    if(S.tab==="mods"&&dest.has("module")){
+      const mod=dest.get("module");
+      if(/^[a-z][a-z0-9_]{0,80}$/.test(mod) && (S.state?.modules||[]).some(m=>m.id===mod)){
+        location.replace("/modules/"+mod+"/index.html");return
+      }
+      const msg=document.createElement("p");
+      msg.textContent="Для этого модуля нет локальной версии. Другие разделы доступны во вкладках.";
+      msg.style.padding="16px";$("main").prepend(msg);
+    }
+    const uid=dest.get("uid");
+    if(uid && dest.get("tab")===S.tab){
+      const item=Array.from($("main").querySelectorAll("[data-uid]")).find(el=>el.dataset.uid===uid);
+      if(item){item.scrollIntoView({block:"center"});item.click()}else toast("Записи уже нет в копии");
+      return;
+    }
+    if(dest.get("new")==="1" && DS[S.tab] && S.tab===dest.get("tab")) openSheet(null)}).catch(e=>toast(e.message));
   setInterval(loadState, 30000);
 })();

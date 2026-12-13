@@ -10,5 +10,10 @@ fun main() {
         check(Recovery.safePath(path) == "/")
     val path = "/modules/mobile/window?sort=1#files"
     check(Recovery.safePath(path) == path)
+    check(Recovery.localQuery("/modules/notes_manager/window?x=3",listOf("notes"))=="?tab=notes")
+    check(Recovery.localQuery("/modules/custom_app/window",emptyList())=="?tab=mods&module=custom_app")
+    check(Recovery.localQuery("/modules/media_manager/window",emptyList())=="?tab=media")
+    check(Recovery.localQuery("/modules/wallet/api/delete",listOf("wallet"))=="")
+    check(Recovery.localQuery("/modules/../window",emptyList())=="")
     println("Recovery OK")
 }
