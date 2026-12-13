@@ -23,23 +23,25 @@ import java.util.concurrent.Executors
 object MediaOffline {
     private const val NOTE_ID = 4310
     private val dl = Executors.newSingleThreadExecutor()
-    private val queued = HashSet<Long>()
+    private val queued = HashSet<Pair<String,Long>>()
     private val STREAM = Regex("/modules/media_manager/api/stream/(\\d+)")
 
-    private fun dir(ctx: Context) = File(ctx.filesDir, "media").apply { mkdirs() }
+    private fun dir(ctx: Context) = File(Prefs(ctx).fileRoot(), "media").apply { mkdirs() }
 
     fun cachedIds(ctx: Context): String = LocalStore.get(ctx).mediaIds().toString()
 
     fun save(ctx: Context, json: String, auto: Boolean = false) {
         val arr = runCatching { JSONArray(json) }.getOrNull() ?: return
         val app = ctx.applicationContext
+        val store=LocalStore.get(app)
+        if(store.owner=="unpaired")return
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val id = o.optLong("id")
-            if (id <= 0 || LocalStore.get(app).mediaPath(id)?.let { File(it).isFile } == true) continue
-            val fresh = synchronized(queued) { queued.add(id) }
+            if (id <= 0 || store.mediaPath(id)?.let { File(it).isFile } == true) continue
+            val fresh = synchronized(queued) { queued.add(store.owner to id) }
             if (!fresh) continue
-            dl.execute { runCatching { fetch(app, o, auto) }; synchronized(queued) { queued.remove(id) } }
+            dl.execute { runCatching { ReplicaScope.runAs(store.owner){fetch(app, o, auto,store)} }; synchronized(queued) { queued.remove(store.owner to id) } }
         }
     }
 
@@ -49,9 +51,10 @@ object MediaOffline {
         st.mediaDelete(id)
     }
 
-    private fun fetch(ctx: Context, o: JSONObject, auto: Boolean) {
+    private fun fetch(ctx: Context, o: JSONObject, auto: Boolean, store:LocalStore) {
+        if(!ReplicaScope.accepts(Prefs(ctx).replicaId))return
         val id = o.optLong("id")
-        val ext = o.optString("filename").substringAfterLast('.', "").lowercase().takeIf { it.length in 2..5 } ?: "bin"
+        val ext = o.optString("filename").substringAfterLast('.', "").lowercase().takeIf { it.matches(Regex("[a-z0-9]{2,5}")) && it!="part" } ?: "bin"
         val f = File(dir(ctx), "$id.$ext")
         val tmp = File(dir(ctx), "$id.part")
         val title = o.optString("title").ifEmpty { o.optString("filename") }
@@ -80,27 +83,30 @@ object MediaOffline {
                 }
                 conn.disconnect()
             }
-            tmp.renameTo(f)
-            LocalStore.get(ctx).mediaPut(o, f.absolutePath, f.length())
-            if (!auto) Notifier.post(ctx, NOTE_ID, NotificationCompat.Builder(ctx, Notifier.CH_INFO).setSmallIcon(R.drawable.ic_stat)
+            check(tmp.renameTo(f))
+            store.mediaPut(o, f.absolutePath, f.length())
+            if (!auto && ReplicaScope.accepts(Prefs(ctx).replicaId)) Notifier.post(ctx, NOTE_ID, NotificationCompat.Builder(ctx, Notifier.CH_INFO).setSmallIcon(R.drawable.ic_stat)
                 .setContentTitle("✅ На телефоне: $title").setContentText("Играет без сети").setAutoCancel(true).build())
-            trim(ctx)
+            trim(ctx,store)
         } catch (e: Exception) {
             tmp.delete()
-            if (!auto) Notifier.post(ctx, NOTE_ID, NotificationCompat.Builder(ctx, Notifier.CH_INFO).setSmallIcon(R.drawable.ic_stat)
+            if (!auto && ReplicaScope.accepts(Prefs(ctx).replicaId)) Notifier.post(ctx, NOTE_ID, NotificationCompat.Builder(ctx, Notifier.CH_INFO).setSmallIcon(R.drawable.ic_stat)
                 .setContentTitle("⚠ Не скачалось: $title").setContentText(e.message ?: "нет связи").setAutoCancel(true).build())
         }
     }
 
     /** Лимит места: удаляем самое старое (скачанное вручную тоже — но только когда превышен лимит). */
-    private fun trim(ctx: Context) {
+    private fun trim(ctx: Context,store:LocalStore) {
         val limit = Prefs(ctx).mediaCacheMb.toLong() * 1024 * 1024
         val files = dir(ctx).listFiles()?.filter { it.isFile && !it.name.endsWith(".part") }?.sortedBy { it.lastModified() } ?: return
         var size = files.sumOf { it.length() }
         for (f in files) {
             if (size <= limit) break
-            size -= f.length()
-            f.nameWithoutExtension.toLongOrNull()?.let { remove(ctx, it) } ?: f.delete()
+            val bytes=f.length()
+            if(f.delete()){
+                size-=bytes
+                f.nameWithoutExtension.toLongOrNull()?.let { if(store.mediaPath(it)==f.absolutePath)store.mediaDelete(it) }
+            }
         }
     }
 

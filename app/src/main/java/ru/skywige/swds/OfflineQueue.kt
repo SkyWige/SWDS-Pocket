@@ -13,8 +13,8 @@ object OfflineQueue {
     private val lock = Any()
     /** Одна отправка за раз: её запускают и служба связи, и фоновая синхронизация — иначе команда выполнится дважды. */
     private val flushLock = java.util.concurrent.locks.ReentrantLock()
-    private fun file(ctx: Context) = File(ctx.filesDir, "offline_queue.jsonl")
-    private fun dir(ctx: Context) = File(ctx.filesDir, "offline_files").also { it.mkdirs() }
+    private fun file(ctx: Context) = File(Prefs(ctx).fileRoot(), "offline_queue.jsonl")
+    private fun dir(ctx: Context) = File(Prefs(ctx).fileRoot(), "offline_files").also { it.mkdirs() }
 
     /** Ошибка «нет связи» (а не ответ сервера с ошибкой) — значит, стоит повторить позже. */
     fun isOffline(e: Throwable?): Boolean = e is ApiException && e.status == 0 && !(e.message ?: "").contains("не привязан")
@@ -62,7 +62,7 @@ object OfflineQueue {
     /** Точки местоположения, собранные без связи (уходят пачкой в «Геолокацию»). */
     fun addGeo(ctx: Context, point: JSONObject) {
         synchronized(lock) {
-            val f = File(ctx.filesDir, "geo_points.jsonl")
+            val f = File(Prefs(ctx).fileRoot(), "geo_points.jsonl")
             f.appendText(point.toString() + "\n")
             // не копим бесконечно: последние ~5000 точек
             if (f.length() > 600_000) {
@@ -72,12 +72,18 @@ object OfflineQueue {
     }
 
     fun geoCount(ctx: Context): Int = synchronized(lock) {
-        val f = File(ctx.filesDir, "geo_points.jsonl")
+        val f = File(Prefs(ctx).fileRoot(), "geo_points.jsonl")
         if (f.exists()) f.readLines().count { it.isNotBlank() } else 0
     }
 
     fun flushGeo(ctx: Context): Int {
-        val f = File(ctx.filesDir, "geo_points.jsonl")
+        val owner=Prefs(ctx).replicaId
+        if(owner=="unpaired" || !flushLock.tryLock())return 0
+        try{return ReplicaScope.runAs(owner){sendGeo(ctx)}}finally{flushLock.unlock()}
+    }
+
+    private fun sendGeo(ctx: Context): Int {
+        val f = File(Prefs(ctx).fileRoot(), "geo_points.jsonl")
         val lines = synchronized(lock) { if (f.exists()) f.readLines().filter { it.isNotBlank() } else emptyList() }
         if (lines.isEmpty()) return 0
         val pts = org.json.JSONArray()
@@ -96,17 +102,21 @@ object OfflineQueue {
 
     /** Файл копируется во внутреннюю папку — исходный content:// может перестать быть доступен. */
     fun addUpload(ctx: Context, uri: Uri, name: String, mime: String, fields: Map<String, String>) {
-        val dst = File(dir(ctx), System.currentTimeMillis().toString() + "_" + name.replace("/", "_"))
+        ReplicaScope.runAs(Prefs(ctx).replicaId){
+        val dst = File(dir(ctx), java.util.UUID.randomUUID().toString() + "_" + name.replace("/", "_"))
         ctx.contentResolver.openInputStream(uri)?.use { inp -> dst.outputStream().use { inp.copyTo(it) } }
             ?: throw ApiException("Нет доступа к файлу $name")
         add(ctx, JSONObject().put("type", "upload").put("path", dst.absolutePath).put("name", name).put("mime", mime)
             .put("fields", JSONObject(fields)).put("title", name))
+        }
     }
 
     /** Отправить всё, что можно. Возвращает число отправленных; останавливается на первой ошибке связи. */
     fun flush(ctx: Context): Int {
+        val owner=Prefs(ctx).replicaId
+        if(owner=="unpaired")return 0
         flushLock.lock()
-        try { return flushLocked(ctx) } finally { flushLock.unlock() }
+        try { return ReplicaScope.runAs(owner){flushLocked(ctx)} } finally { flushLock.unlock() }
     }
 
     /** Убрать из очереди именно этот элемент (а не «первый»: очередь могли очистить или дополнить). */
@@ -122,6 +132,7 @@ object OfflineQueue {
         var sent = 0
         val failed = ArrayList<String>()
         while (true) {
+            if(!ReplicaScope.accepts(Prefs(ctx).replicaId))break
             val list = items(ctx)
             if (list.isEmpty()) break
             val it = list.first()
@@ -146,14 +157,14 @@ object OfflineQueue {
                 }
                 sent++
             } catch (e: Exception) {
+                if (!ReplicaScope.accepts(Prefs(ctx).replicaId) || (e is ApiException && e.status in setOf(401,403,409,429,495)) || isServerTrouble(e)) break
                 if (isOffline(e)) break                                  // связи всё ещё нет — подождём
-                // запись человека не теряем из-за временной ошибки сервера
-                if (it.optString("type") in setOf("quick", "exec") && isServerTrouble(e)) break
                 failed.add(it.optString("title") + ": " + (e.message ?: "ошибка"))
-                if (it.optString("type") == "upload") File(it.optString("path")).delete()
+                if (it.optString("type") == "upload") break
             }
             if (!remove(ctx, it)) break                            // очередь изменили снаружи — начнём заново в следующий раз
         }
+        if(!ReplicaScope.accepts(Prefs(ctx).replicaId))return sent
         if (sent > 0) runCatching { OfflineData.fetch(ctx) }        // снимок для офлайн-экрана — уже с учётом отправленного
         if (sent > 0) Notifier.simple(ctx, 3500, "📶 Связь с SWDS восстановлена", "Отправлено из очереди: $sent",
             Notifier.CH_FILES, timeoutMs = 60_000)
@@ -161,8 +172,8 @@ object OfflineQueue {
         return sent
     }
 
-    fun clear(ctx: Context) {
+    fun clear(ctx: Context) = ReplicaScope.runAs(Prefs(ctx).replicaId) { synchronized(lock){
         items(ctx).filter { it.optString("type") == "upload" }.forEach { File(it.optString("path")).delete() }
         save(ctx, emptyList())
-    }
+    }}
 }

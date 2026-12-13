@@ -395,10 +395,7 @@ class MainActivity : Activity() {
         loggedIn = true
     }
 
-    private fun isOurs(url: String): Boolean {
-        val host = Uri.parse(url).host ?: return false
-        return Prefs(this).servers.any { Uri.parse(it).host == host }
-    }
+    private fun isOurs(url:String)=ServerTrust.known(url,Prefs(this).servers)
 
     // ───────── навигация ─────────
     private fun buildNav() {
@@ -691,7 +688,14 @@ class MainActivity : Activity() {
         @SuppressLint("WebViewClientOnReceivedSslError")
         override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
             // самоподписанный сертификат домашнего SWDS — только для адресов, к которым привязан телефон
-            if (isOurs(error.url)) handler.proceed() else handler.cancel()
+            val trusted=runCatching{
+                val encoded=android.net.http.SslCertificate.saveState(error.certificate)?.getByteArray("x509-certificate")
+                    ?: return@runCatching false
+                val cert=java.security.cert.CertificateFactory.getInstance("X.509")
+                    .generateCertificate(encoded.inputStream()) as java.security.cert.X509Certificate
+                isOurs(error.url) && ServerTrust.matches(cert,Prefs(this@MainActivity).serverPin(error.url))
+            }.getOrDefault(false)
+            if(trusted)handler.proceed() else handler.cancel()
         }
     }
 
@@ -879,16 +883,9 @@ class MainActivity : Activity() {
                 CookieManager.getInstance().getCookie(url)?.let { conn.setRequestProperty("Cookie", it) }
                 if (isOurs(url)) conn.setRequestProperty("Authorization", "Bearer " + Prefs(app).token)
                 ua?.let { conn.setRequestProperty("User-Agent", it) }
-                if (conn is javax.net.ssl.HttpsURLConnection && isOurs(url)) {
-                    // тот же самоподписанный сертификат, что и в WebView
-                    val tm = arrayOf<javax.net.ssl.TrustManager>(object : javax.net.ssl.X509TrustManager {
-                        override fun checkClientTrusted(c: Array<out java.security.cert.X509Certificate>?, a: String?) {}
-                        override fun checkServerTrusted(c: Array<out java.security.cert.X509Certificate>?, a: String?) {}
-                        override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
-                    })
-                    val sc = javax.net.ssl.SSLContext.getInstance("TLS"); sc.init(null, tm, java.security.SecureRandom())
-                    conn.sslSocketFactory = sc.socketFactory
-                    conn.hostnameVerifier = javax.net.ssl.HostnameVerifier { _, _ -> true }
+                if(isOurs(url)){
+                    conn.instanceFollowRedirects=false
+                    ServerTrust.configure(conn,Prefs(app).serverPin(url))
                 }
                 if (conn.responseCode >= 400) throw ApiException("Ошибка ${conn.responseCode}")
                 val type = mime ?: conn.contentType ?: Files.mimeOf(name)

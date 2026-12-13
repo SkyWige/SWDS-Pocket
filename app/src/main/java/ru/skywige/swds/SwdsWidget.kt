@@ -35,7 +35,7 @@ class SwdsWidget : AppWidgetProvider() {
 
     override fun onDeleted(ctx: Context, ids: IntArray) {
         val p = Prefs(ctx)
-        for (id in ids) { p.setWidget(id, null); p.setWidgetCache(id,"{}") }
+        for (id in ids) { WidgetPhoto.file(ctx,id).delete(); p.setWidget(id, null); p.setWidgetCache(id,"{}") }
     }
 
     override fun onReceive(ctx: Context, intent: Intent) {
@@ -75,15 +75,19 @@ class SwdsWidget : AppWidgetProvider() {
         fun fetch(ctx: Context, appWidgetId: Int) {
             val p = Prefs(ctx)
             val conf = p.widgetFor(appWidgetId) ?: return
+            val owner=p.replicaId
+            fun current()=owner==p.replicaId && p.widgetFor(appWidgetId)?.toString()==conf.toString()
             if (!p.paired) {
                 p.setWidgetCache(appWidgetId, JSONObject().put("ok", false).put("error", "Телефон не привязан к SWDS").toString())
                 render(ctx, appWidgetId); return
             }
             try {
                 val r = if(conf.optString("wid").startsWith("local:")) PocketWidgets.build(ctx,conf) else Api.get(ctx, "/modules/mobile/api/widget/" + Uri.encode(conf.optString("wid"), ":"), 20000)
+                if(!current())return
                 r.put("fetched", System.currentTimeMillis())
                 p.setWidgetCache(appWidgetId, r.toString())
             } catch (e: Exception) {
+                if(!current())return
                 val old = p.widgetCache(appWidgetId)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: JSONObject()
                 old.put("stale", true).put("stale_error", e.message ?: "нет связи")
                 p.setWidgetCache(appWidgetId, old.toString())
@@ -119,9 +123,11 @@ class SwdsWidget : AppWidgetProvider() {
             rv.setTextColor(R.id.refresh, pal.muted)
             rv.setTextColor(R.id.empty, pal.muted)
             val fetched = data?.optLong("fetched", 0) ?: 0
+            val source = data?.optLong("sourceTime") ?: 0L
+            val stamp = if(source>0) source else fetched
             rv.setTextViewText(R.id.updated, when {
                 data?.optBoolean("stale") == true -> "⚠ нет связи"
-                fetched > 0 -> SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(fetched))
+                stamp > 0 -> SimpleDateFormat(if(source>0)"dd.MM HH:mm" else "HH:mm", Locale.getDefault()).format(Date(stamp))
                 else -> ""
             })
             // маленький виджет: прячем время и чип, ужимаем поля — чтобы название помещалось целиком
@@ -175,6 +181,16 @@ class SwdsWidget : AppWidgetProvider() {
             rv.setOnClickPendingIntent(R.id.chip, titleIntent)
             rv.setOnClickPendingIntent(R.id.empty, titleIntent)
 
+            val photo=if(p.paired && conf!=null && conf.optString("wid")=="local:frame" && conf.optString("owner")==p.replicaId)
+                android.graphics.BitmapFactory.decodeFile(WidgetPhoto.file(ctx,appWidgetId).absolutePath) else null
+            rv.setViewVisibility(R.id.frame_photo,if(photo!=null)android.view.View.VISIBLE else android.view.View.GONE)
+            if(photo!=null){
+                rv.setImageViewBitmap(R.id.frame_photo,photo)
+                for(v in intArrayOf(R.id.list,R.id.grid,R.id.empty))rv.setViewVisibility(v,android.view.View.GONE)
+                rv.setOnClickPendingIntent(R.id.frame_photo,PendingIntent.getActivity(ctx,appWidgetId,
+                    Intent(ctx,WidgetConfigActivity::class.java).putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID,appWidgetId),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+            }
             mgr.updateAppWidget(appWidgetId, rv)
             @Suppress("DEPRECATION")
             mgr.notifyAppWidgetViewDataChanged(appWidgetId, target)

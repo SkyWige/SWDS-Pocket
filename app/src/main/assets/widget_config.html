@@ -7,10 +7,19 @@
 .w.on { border-color: var(--accent); background: var(--soft); }
 .w .ic { font-size: 26px; width: 34px; text-align: center; } .w .t { flex: 1; min-width: 0; }
 .w .t b { display: block; } .w .t small { color: var(--muted); font-size: 12.5px; }
+.w {cursor:pointer;transition:background .15s}.w:active{background:var(--soft)}
+.w .ic{background:var(--soft);border-radius:13px;font-size:21px;height:40px;width:40px;display:grid;place-items:center}
+.w .t small{display:block;line-height:1.45;margin-top:3px}
+#find{width:100%;padding:14px;border:1px solid var(--line);border-radius:16px;background:var(--surface);color:inherit;font:inherit;box-sizing:border-box}
+#composer .slot{display:flex;align-items:center;gap:4px;padding:7px 0;border-bottom:1px solid var(--line)}
+.slot span{flex:1}.slot button{padding:9px 13px}.slot button:disabled{opacity:.3}
+[hidden]{display:none!important}
 </style></head>
 <body>
 <div class="top"><h1 id="h">🧩 Виджет SWDS</h1><p id="sub">Что показывать на домашнем экране</p></div>
 <div class="wrap">
+  <input id="find" type="search" placeholder="Поиск виджета" aria-label="Поиск виджета" hidden>
+  <div class="card" id="composer" hidden></div>
   <div id="list"><p class="muted">Загрузка…</p></div>
   <p class="muted" id="foot">Свои виджеты делаются в SWDS → «Виджеты рабочего стола» и сразу появляются здесь.
     Цвета виджетов (тема SWDS или обои) — в настройках приложения.</p>
@@ -24,6 +33,13 @@ const row = (w, on) => `<div class="w ${on ? "on" : ""}" data-id="${esc(w.id)}">
   <span class="ic">${esc(w.icon || "🧩")}</span><div class="t"><b>${esc(w.name)}</b><small>${esc(w.description || "")}</small></div></div>`;
 
 const localWidgets=[
+ ["stack","▤","Конструктор стопки","Выберите карточки и задайте их порядок"],
+ ["frame","▧","Фоторамка","Один снимок с телефона без отправки на сервер. Нажмите на фото, чтобы заменить."],
+ ["pastime","🎡","Чем заняться?","Идея дня и ваши задачи. Переключение без сети"],
+ ["album","♫","Рулетка альбомов","Запустить случайный альбом в медиатеке SWDS по сети"],
+ ["wellness","♡","Здоровье и привычки","Шаги и цель за сегодня. Переход к привычкам по сети"],
+ ["tasks","✓","Мои задачи","Ближайшие дела из локальной копии и быстрое добавление"],
+ ["notes","▥","Мои заметки","Закреплённые и последние заголовки без текста заметок"],
  ["jobs","💼","Вакансии","Последние вакансии, зарплата и город"],
  ["kufar","🏠","Kufar","Последние предложения, адрес и цена без скачивания фото"],
  ["wallet","💳","Кошелёк","Остатки и траты сегодня. Суммы будут видны на рабочем столе."],
@@ -32,18 +48,50 @@ const localWidgets=[
  ["inventory","📦","Вне дома","Где и у кого лежат вещи"],
  ["shopping","🛒","Купить","Нажми на товар, чтобы отметить покупку"],
  ["sync","↻","Связь","Последний обмен, очередь и уведомления"],
- ["stack","▤","Стопка","События, вещи, покупки и связь на одном месте"]
+
 ].map(([id,icon,name,description])=>({id:"local:"+id,kind:"phone",icon,name,description}));
-function drawList(ws) {
-  ws=localWidgets.concat(ws.filter(x=>!String(x.id).startsWith("local:")));
-  const b = ws.filter(w => w.kind === "builtin"), d = ws.filter(w => !["phone","builtin"].includes(w.kind));
-  $("list").innerHTML = `<div class="card"><h2>На телефоне · офлайн</h2>${localWidgets.map(w=>row(w,cur&&cur.wid===w.id)).join("")}</div><div class="card"><h2>Встроенные</h2>${b.map(w => row(w, cur && cur.wid === w.id)).join("")}</div>` +
-    (d.length ? `<div class="card"><h2>Виджеты SWDS Desktop</h2>${d.map(w => row(w, cur && cur.wid === w.id)).join("")}</div>` : "");
-  document.querySelectorAll(".w").forEach(el => el.onclick = async () => {
-    const w = ws.find(x => x.id === el.dataset.id);
-    el.classList.add("on");
-    await P.call("widget_set", { wid: w.id, name: w.name });
+const parts=localWidgets.filter(w=>!["local:frame","local:stack"].includes(w.id));
+const key=w=>w.id.slice(6);
+let chosen=[...new Set(cur?.cards||["calendar","inventory","shopping","sync"])].filter(k=>parts.some(w=>key(w)===k));
+function compose(){
+  $("list").hidden=$("find").hidden=true;
+  const box=$("composer");
+  box.hidden=false;
+  box.innerHTML=`<h2>Моя стопка · ${chosen.length}</h2><p class="muted">На экране будет одна карточка. Переключайте их стрелкой. Данные видны всем, кто видит экран телефона.</p>`+
+    chosen.map((id,i)=>{
+      const w=parts.find(x=>key(x)===id);
+      return `<div class="slot"><span>${w.icon} ${esc(w.name)}</span><button class="btn" aria-label="Выше" data-up="${i}" ${i?"":"disabled"}>↑</button><button class="btn" aria-label="Ниже" data-down="${i}" ${i+1<chosen.length?"":"disabled"}>↓</button><button class="btn" aria-label="Убрать" data-del="${i}">×</button></div>`
+    }).join("")+`<p><button class="btn full" id="saveStack" ${chosen.length?"":"disabled"}>Сохранить стопку</button></p><button class="btn full" id="backList">К каталогу</button><h2>Добавить</h2>`+
+    parts.filter(w=>!chosen.includes(key(w))).map(w=>row(w,false)).join("");
+  box.querySelectorAll(".w").forEach(el=>el.onclick=()=>{chosen.push(el.dataset.id.slice(6));compose()});
+  box.querySelectorAll(".slot button").forEach(el=>el.onclick=()=>{
+    const d=el.dataset;
+    if(d.del!=null)chosen.splice(+d.del,1);
+    else {const i=Number(d.up??d.down),j=d.up!=null?i-1:i+1;[chosen[i],chosen[j]]=[chosen[j],chosen[i]]}
+    compose();
   });
+  $("saveStack").onclick=()=>P.call("widget_set",{wid:"local:stack",name:"Моя стопка",cards:chosen});
+  $("backList").onclick=()=>{box.hidden=true;$("list").hidden=$("find").hidden=false};
+}
+function drawList(ws) {
+  $("find").hidden=!$("composer").hidden;
+  ws=localWidgets.concat(ws.filter(x=>!String(x.id).startsWith("local:")));
+  function filter(){
+    const q=$("find").value.toLowerCase().trim();
+    const groups=[["На телефоне","phone"],["Сервер SWDS","builtin"],["Другие модули и Desktop","extra"]];
+    $("list").innerHTML=groups.map(([label,group])=>{
+      const found=ws.filter(w=>(["phone","builtin"].includes(w.kind)?w.kind:"extra")===group &&
+        [w.name,w.description,w.id].join(" ").toLowerCase().includes(q));
+      return found.length?`<div class="card"><h2>${label} · ${found.length}</h2>${found.map(w=>row(w,cur&&cur.wid===w.id)).join("")}</div>`:"";
+    }).join("")||'<p class="muted">Ничего не найдено</p>';
+    $("list").querySelectorAll(".w").forEach(el=>el.onclick=()=>{
+      const w=ws.find(x=>x.id===el.dataset.id);
+      if(w.id==="local:stack"){compose();window.scrollTo(0,0);return}
+      return P.call("widget_set",{wid:w.id,name:w.name});
+    });
+  }
+  $("find").oninput=filter;
+  filter();
 }
 
 function drawButtons() {

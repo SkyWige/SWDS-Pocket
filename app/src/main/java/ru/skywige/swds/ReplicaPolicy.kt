@@ -23,3 +23,16 @@ internal object ReplicaPolicy {
     fun order(known:List<String>,pin:String,last:String,current:String,cool:Set<String>):List<String> =
         (listOf(pin,last,current)+known).filter{it.isNotBlank() && it in known}.distinct().sortedBy{it in cool}
 }
+
+/** A worker keeps its original files and cannot retry a request as a different user. */
+internal object ReplicaScope {
+    private val current=ThreadLocal<String>()
+    fun owner(live:String)=current.get()?:live
+    fun accepts(live:String)=owner(live)==live
+    fun <T> runAs(id:String, work:()->T):T {
+        val prior=current.get()
+        check(prior==null || prior==id)
+        current.set(id)
+        try{return work()}finally{if(prior==null)current.remove() else current.set(prior)}
+    }
+}

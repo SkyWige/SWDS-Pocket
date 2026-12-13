@@ -14,7 +14,7 @@ import java.io.File
  */
 object OfflineData {
     private val lock = Any()
-    private fun file(ctx: Context) = File(ctx.filesDir, "offline_bundle.json")
+    private fun file(ctx: Context) = File(Prefs(ctx).fileRoot(), "offline_bundle.json")
 
     fun read(ctx: Context): String = synchronized(lock) {
         val f = file(ctx)
@@ -33,6 +33,12 @@ object OfflineData {
 
     /** Скачать свежий снимок. Неотправленные правки (_pending) переносятся в новый снимок. */
     fun fetch(ctx: Context): Boolean {
+        val owner=Prefs(ctx).replicaId
+        if(owner=="unpaired" || !ReplicaScope.accepts(owner))return false
+        return ReplicaScope.runAs(owner){fetchForOwner(ctx)}
+    }
+
+    private fun fetchForOwner(ctx: Context): Boolean {
         val r = Api.get(ctx, "/modules/mobile/api/offline_bundle", 30000)
         if (!r.optBoolean("ok", true)) return false
         val queued = OfflineQueue.items(ctx).mapNotNull { it.optString("client_id").takeIf { s -> s.isNotEmpty() } }.toSet()
@@ -45,6 +51,7 @@ object OfflineData {
         }
         r.put("_pending", keep).put("fetched", System.currentTimeMillis())
         save(ctx, r.toString())
+        if(!ReplicaScope.accepts(Prefs(ctx).replicaId))return false
         Prefs(ctx).offlineFetched = System.currentTimeMillis()
         return true
     }

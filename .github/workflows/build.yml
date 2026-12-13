@@ -13,14 +13,21 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
+
+      - name: Проверка виджетов и локальной работы
+        run: |
+          python3 checks/check-sources.py
+          node checks/widget-check.js
+          node checks/offline-check.js
+          python3 checks/restore-sql.py
 
       - name: Проверка ключей
         id: keys
@@ -30,6 +37,9 @@ jobs:
         run: |
           set -eu
           chmod +x gradlew
+          expected=0386df058c38a1273000e6ca5c9a8f5bd17b3dbeb04db0bd53a358f39351e621
+          actual=$(keytool -exportcert -alias swds -keystore app/ci-fallback.jks -storepass swds-fallback | sha256sum | cut -d' ' -f1)
+          [[ "$actual" == "$expected" ]] || { echo "::error::Подпись резервного ключа изменилась"; exit 1; }
           if [[ -n "$SIGNING_KEYSTORE_B64" && -n "$SIGNING_PASSWORD" ]]; then
             umask 077
             printf '%s' "$SIGNING_KEYSTORE_B64" | base64 --decode > app/release.jks
@@ -39,7 +49,7 @@ jobs:
             echo "::error::Отсутствует один из двух секретов подписи"
             exit 1
           else
-            echo "::warning::Нет секретов подписи. Доступен только резервный APK в артефактах."
+            echo "::notice::Сборка с резервной подписью. Основной ключ не настроен."
             echo "primary=no" >> "$GITHUB_OUTPUT"
           fi
           V="$(cut -d= -f2 < version.properties).$GITHUB_RUN_NUMBER"
@@ -50,7 +60,7 @@ jobs:
           SWDS_FORCE_FALLBACK: "1"
         run: |
           set -eo pipefail
-          ./gradlew --no-daemon assembleRelease 2>&1 | tee build.log
+          ./gradlew --no-daemon --console=plain --stacktrace assembleRelease 2>&1 | tee build.log
           cp app/build/outputs/apk/release/app-release.apk "SWDS-Pocket-${{ steps.keys.outputs.version }}-fallback.apk"
 
       - name: Основной APK
@@ -59,7 +69,7 @@ jobs:
           SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
         run: |
           set -eo pipefail
-          ./gradlew --no-daemon clean assembleRelease 2>&1 | tee -a build.log
+          ./gradlew --no-daemon --console=plain --stacktrace clean assembleRelease 2>&1 | tee -a build.log
           cp app/build/outputs/apk/release/app-release.apk "SWDS-Pocket-${{ steps.keys.outputs.version }}.apk"
 
       - name: Проверка подписи каждого APK
@@ -82,20 +92,29 @@ jobs:
         if: always()
         run: rm -f app/release.jks
 
-      - name: Ошибки сборки → комментарий к коммиту
+      - name: Причина ошибки в сводке запуска
         if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           {
-            echo "### ❌ Сборка не прошла"
+            echo '### Сборка Pocket остановилась'
+            echo '```text'
+            if [[ -s build.log ]]; then
+              grep -E '^e: |error:|What went wrong|FAILURE|Execution failed|AAPT|resource .* not found' -A3 build.log | sed -n '1,100p' || tail -40 build.log
+            else
+              echo 'Откройте первый красный шаг. Gradle не запустился или журнал ещё не создан.'
+            fi
             echo '```'
-            grep -E "^e: |error:|What went wrong|FAILURE|Execution failed|AAPT|resource .* not found" -A4 build.log | head -150
-            echo '```'
-          } > report.md
-          gh api repos/${{ github.repository }}/commits/${{ github.sha }}/comments -F body=@report.md || true
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - name: Журнал Gradle
+        if: failure() && hashFiles('build.log') != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: SWDS-build-log-${{ github.run_number }}
+          path: build.log
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v6
         with:
           name: SWDS-Pocket-${{ steps.keys.outputs.version }}
           path: SWDS-Pocket-*.apk

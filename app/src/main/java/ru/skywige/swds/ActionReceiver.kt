@@ -43,11 +43,19 @@ object Actions {
     fun perform(act: Activity, a: JSONObject, widgetId: Int = -1) {
         val ctx = act.applicationContext
         when {
+            a.optBoolean("pocket_idea") && widgetId >= 0 -> {
+                val p=Prefs(ctx)
+                val conf=p.widgetFor(widgetId)?:return
+                if(conf.optString("wid") !in setOf("local:pastime","local:stack"))return
+                conf.put("idea",(conf.optInt("idea")+1) and Int.MAX_VALUE)
+                p.setWidget(widgetId,conf)
+                Thread{runCatching{SwdsWidget.fetch(ctx.applicationContext,widgetId)}}.start()
+            }
             a.optBoolean("pocket_next") && widgetId >= 0 -> {
                 val p=Prefs(ctx)
                 val conf=p.widgetFor(widgetId)?:return
                 if(conf.optString("wid")!="local:stack")return
-                conf.put("page",(conf.optInt("page")+1)%4)
+                conf.put("page",(conf.optInt("page")+1)%PocketWidgets.pages(conf).size)
                 p.setWidget(widgetId,conf)
                 PocketWidgets.refresh(ctx)
             }

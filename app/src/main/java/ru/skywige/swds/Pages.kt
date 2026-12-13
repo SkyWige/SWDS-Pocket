@@ -241,7 +241,7 @@ object Bridge {
         val errors = ArrayList<String>()
         for (u in urls.distinct()) {
             try {
-                val r = Api.pair(u, code, name, Build.MANUFACTURER + " " + Build.MODEL)
+                val r = Api.pair(act,u, code, name, Build.MANUFACTURER + " " + Build.MODEL)
                 if (!r.optBoolean("ok")) { errors.add(r.optString("error")); continue }
                 val servers = ArrayList<String>()
                 servers.add(u)
@@ -249,7 +249,7 @@ object Bridge {
                 if (rs != null) for (i in 0 until rs.length()) servers.add(rs.optString(i).trimEnd('/'))
                 urls.forEach { servers.add(it) }
                 synchronized(SubSync) {
-                    if (p.paired) p.replicaId
+                    p.bindFiles()
                     LocalServer.forgetSession()
                     p.token = ""
                     p.selectReplica(r.optString("server_id"), r.optString("user"), r.getString("device_id"))
@@ -260,10 +260,11 @@ object Bridge {
                     p.serverName = r.optString("server_name", "SWDS")
                     p.serverId = r.optString("server_id")
                     p.lastQueueId = 0
+                    r.optString("_localPin").takeIf{it.isNotBlank()}?.let{p.setServerPin(u,it)}
                     p.token = r.getString("token")
                     SubSync.resetStatus()
                 }
-                PocketWidgets.refresh(act)
+                SwdsWidget.refreshAll(act)
                 // старые уведомления из очереди сервера новому телефону не показываем
                 runCatching { hello(act) }.getOrNull()?.let { p.lastQueueId = it.optLong("last_id", 0) }
                 SyncWorker.schedule(act)
@@ -582,6 +583,35 @@ class WidgetConfigActivity : LocalPageActivity() {
         .put("kind", if (isButton) "button" else "list")
         .put("current", (if (isButton) Prefs(this).buttonFor(widgetId) else Prefs(this).widgetFor(widgetId)) ?: JSONObject.NULL)
 
+    @Deprecated("Android activity result")
+    override fun onActivityResult(requestCode:Int,resultCode:Int,data:Intent?){
+        if(requestCode!=9124){super.onActivityResult(requestCode,resultCode,data);return}
+        if(resultCode!=RESULT_OK)return
+        val uri=data?.data?:return
+        Thread {
+            runCatching {
+                WidgetPhoto.save(this,widgetId,uri)
+                installWidget(JSONObject().put("wid","local:frame").put("name","Фоторамка"))
+            }.onFailure {
+                main.post { android.widget.Toast.makeText(this,"Не удалось открыть фото. Выберите другой снимок.",android.widget.Toast.LENGTH_LONG).show() }
+            }
+        }.start()
+    }
+
+    private fun installWidget(conf:JSONObject){
+        val prefs=Prefs(this)
+        prefs.setWidgetCache(widgetId,"{}")
+        if(conf.optString("wid")=="local:frame")conf.put("owner",prefs.replicaId)
+        prefs.setWidget(widgetId,conf)
+        if(conf.optString("wid")!="local:frame")WidgetPhoto.file(this,widgetId).delete()
+        SwdsWidget.render(this,widgetId)
+        main.post{
+            setResult(RESULT_OK,Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID,widgetId))
+            finish()
+        }
+        SwdsWidget.fetch(applicationContext,widgetId)
+    }
+
     override fun handle(id: String, method: String, a: JSONObject): JSONObject? = when (method) {
         "button_set" -> {
             Prefs(this).setButton(widgetId, JSONObject().put("icon", a.optString("icon")).put("title", a.optString("title"))
@@ -594,11 +624,21 @@ class WidgetConfigActivity : LocalPageActivity() {
             ok()
         }
         "widget_set" -> {
-            Prefs(this).setWidget(widgetId, JSONObject().put("wid", a.optString("wid")).put("name", a.optString("name")))
-            SwdsWidget.fetch(this, widgetId)
-            main.post {
-                setResult(RESULT_OK, Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId))
-                finish()
+            val wid=a.getString("wid")
+            if(wid=="local:frame"){
+                main.post {
+                    runCatching{
+                        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{
+                            type="image/*"
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            putExtra(Intent.EXTRA_LOCAL_ONLY,true)
+                        },9124)
+                    }.onFailure { android.widget.Toast.makeText(this,"Нет приложения для выбора фото",android.widget.Toast.LENGTH_SHORT).show() }
+                }
+            }else{
+                val conf=JSONObject().put("wid",wid).put("name",a.optString("name").take(72))
+                if(wid=="local:stack")conf.put("cards",JSONArray(PocketWidgets.pages(a)))
+                installWidget(conf)
             }
             ok()
         }

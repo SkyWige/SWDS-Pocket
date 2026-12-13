@@ -9,13 +9,7 @@ import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
-import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 
 class ApiException(message: String, val status: Int = 0) : IOException(message)
 
@@ -28,24 +22,11 @@ object Api {
 
     fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
-    /** Самоподписанный сертификат SWDS (HTTPS на домашнем сервере) — доверяем только нашим адресам. */
-    private fun relaxTls(conn: HttpURLConnection) {
-        if (conn !is HttpsURLConnection) return
-        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-        })
-        val ctx = SSLContext.getInstance("TLS")
-        ctx.init(null, trustAll, SecureRandom())
-        conn.sslSocketFactory = ctx.socketFactory
-        conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
-    }
-
-    fun open(base: String, path: String, method: String, token: String?, timeoutMs: Int = 15000,
-             readTimeoutMs: Int = 30000): HttpURLConnection {
+    fun open(ctx: Context, base: String, path: String, method: String, token: String?, timeoutMs: Int = 15000,
+             readTimeoutMs: Int = 30000, allowFirstUse: Boolean = false): HttpURLConnection {
         val conn = URL(base + path).openConnection() as HttpURLConnection
-        relaxTls(conn)
+        require(!allowFirstUse || (token==null && path=="/modules/mobile/api/pair" && method=="POST"))
+        ServerTrust.configure(conn,if(allowFirstUse)null else Prefs(ctx).serverPin(base),allowFirstUse)
         conn.requestMethod = method
         conn.connectTimeout = timeoutMs
         conn.readTimeout = readTimeoutMs
@@ -56,46 +37,9 @@ object Api {
         return conn
     }
 
-    /** Выполнить запрос с перебором адресов. block получает соединение и возвращает результат. */
     fun <T> withServer(ctx: Context, path: String, method: String, timeoutMs: Int = 12000, readTimeoutMs: Int = 30000,
-                       block: (HttpURLConnection) -> T): T {
-        try {
-            return attempt(ctx, path, method, timeoutMs, readTimeoutMs, block)
-        } catch (e: ApiException) {
-            // ни один адрес не ответил — может, роутер выдал компьютеру новый IP: ищем SWDS в сети и пробуем ещё раз
-            if (e.status == 0 && Prefs(ctx).paired && Discovery.heal(ctx)) return attempt(ctx, path, method, timeoutMs, readTimeoutMs, block)
-            throw e
-        }
-    }
-
-    private fun <T> attempt(ctx: Context, path: String, method: String, timeoutMs: Int, readTimeoutMs: Int,
-                            block: (HttpURLConnection) -> T): T {
-        val p = Prefs(ctx)
-        val type=p.transport()
-        val list=p.ordered(type)
-        val owner=p.replicaId
-        val token=p.token
-        if (list.isEmpty()) throw ApiException("Телефон не привязан к SWDS")
-        var last: Exception? = null
-        for (base in list) {
-            try {
-                if(owner!=p.replicaId || token!=p.token)throw ApiException("Привязка изменена",409)
-                val conn = open(base, path, method, token, timeoutMs, readTimeoutMs)
-                val r = block(conn)
-                if(owner!=p.replicaId || token!=p.token)throw ApiException("Привязка изменена",409)
-                if (p.activeServer != base) p.activeServer = base
-                p.routeResult(type,base,true)
-                return r
-            } catch (e: ApiException) {
-                if (e.status in 400..599) throw e     // сервер ответил — другой адрес не поможет
-                last = e
-            } catch (e: IOException) {
-                if(owner==p.replicaId)p.routeResult(type,base,false)
-                last = e
-            }
-        }
-        throw ApiException("Нет связи с SWDS: " + (last?.message ?: "все адреса недоступны"))
-    }
+                       block: (HttpURLConnection) -> T): T =
+        ConnectionManager.withServer(ctx,path,method,timeoutMs,readTimeoutMs,block)
 
     private fun readAll(s: InputStream?): String {
         if (s == null) return ""
@@ -203,13 +147,22 @@ object Api {
         }
 
     /** Привязка: без токена, по коду с экрана SWDS. */
-    fun pair(base: String, code: String, name: String, model: String): JSONObject {
-        val conn = open(base.trimEnd('/'), "/modules/mobile/api/pair", "POST", null, 10000, 20000)
+    fun pair(ctx: Context, base: String, code: String, name: String, model: String): JSONObject {
+        val conn = open(ctx,base.trimEnd('/'), "/modules/mobile/api/pair", "POST", null, 10000, 20000, allowFirstUse=true)
         conn.doOutput = true
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
         val body = JSONObject().put("code", code.trim()).put("name", name).put("model", model)
             .put("app_version", BuildConfig.VERSION_NAME)
         conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-        return result(conn)
+        try {
+            val pin=if(conn is HttpsURLConnection){
+                conn.responseCode
+                ServerTrust.keyOf(conn.serverCertificates.first())
+            }else null
+            return result(conn).also { response ->
+                response.remove("_localPin")
+                if(pin!=null && response.optBoolean("ok")) response.put("_localPin",pin)
+            }
+        }finally{conn.disconnect()}
     }
 }

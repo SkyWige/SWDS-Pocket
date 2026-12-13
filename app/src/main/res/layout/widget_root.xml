@@ -26,6 +26,9 @@
                     android:gravity="center" android:textSize="15sp" android:textColor="#64748B" android:text="⟳" />
             </FrameLayout>
         </LinearLayout>
+        <ImageView android:id="@+id/frame_photo" android:layout_width="match_parent" android:layout_height="0dp"
+            android:layout_weight="1" android:layout_marginTop="6dp" android:visibility="gone" android:scaleType="fitCenter"
+            android:contentDescription="Фоторамка" />
         <ListView android:id="@+id/list" android:layout_width="match_parent" android:layout_height="0dp"
             android:layout_weight="1" android:layout_marginTop="8dp" android:divider="@null" android:dividerHeight="0dp"
             android:scrollbars="none" />

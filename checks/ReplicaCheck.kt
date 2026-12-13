@@ -1,6 +1,15 @@
 package ru.skywige.swds
 import java.time.LocalDateTime
 fun main(){
+    check(ReplicaScope.accepts("b"))
+    ReplicaScope.runAs("a"){
+        check(!ReplicaScope.accepts("b"))
+        check(ReplicaScope.owner("b")=="a")
+        check(runCatching{ReplicaScope.runAs("b"){}}.isFailure)
+        check(ReplicaScope.runAs("a"){ReplicaScope.accepts("a")})
+    }
+    runCatching{ReplicaScope.runAs("a"){error("network failure")}}
+    check(ReplicaScope.accepts("b"))
     val p=ReplicaPolicy
     check(p.identity("server","one","a")==p.identity("server","one","b"))
     check(p.identity("server","one","a")!=p.identity("server","two","a"))

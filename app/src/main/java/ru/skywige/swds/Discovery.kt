@@ -126,11 +126,12 @@ object Discovery {
         return synchronized(out) { out.values.toList() }
     }
 
-    private fun works(ctx: Context, url: String, token: String): Boolean = runCatching {
-        val c = Api.open(url, "/modules/mobile/api/hello", "GET", token, 3000, 6000)
-        val code = c.responseCode
-        c.disconnect()
-        code == 200
+    private fun works(ctx: Context, url: String, token: String, pin:String?=null): Boolean = runCatching {
+        val c = Api.open(ctx,url, "/modules/mobile/api/hello", "GET", token, 3000, 6000)
+        try {
+            if(pin!=null)ServerTrust.configure(c,pin)
+            c.responseCode==200
+        }finally{c.disconnect()}
     }.getOrDefault(false)
 
     /**
@@ -148,7 +149,15 @@ object Discovery {
         for (f in scan(ctx, 2000)) {
             if (mine.isNotEmpty() && f.id.isNotEmpty() && f.id != mine) continue
             for (u in f.urls) {
-                if (!works(ctx, u, p.token)) continue          // токен подходит — значит, это действительно наш сервер
+                if (!ServerTrust.known(u,p.servers)) {
+                    // Only try a new network address when the existing TLS key can authenticate it.
+                    if(mine.isBlank() || mine!=f.id || !u.startsWith("https://"))continue
+                    val pin=p.servers.mapNotNull { addr -> runCatching{p.serverPin(addr)}.getOrNull() }
+                        .distinct().singleOrNull()?:continue
+                    if(p.serverPin(u)?.let{it!=pin}==true)continue
+                    if(!works(ctx,u,p.token,pin))continue
+                    p.setServerPin(u,pin)
+                }else if (!works(ctx, u, p.token))continue
                 p.servers = listOf(u) + p.servers.filter { it != u }
                 p.activeServer = u
                 if (mine.isEmpty() && f.id.isNotEmpty()) p.serverId = f.id

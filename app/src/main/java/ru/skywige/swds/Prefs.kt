@@ -23,13 +23,25 @@ class Prefs(ctx: Context) {
             }
         }
     fun databaseFor(key: String) = if (key == sp.getString("legacy_owner",null)) "subserver.db" else "sub-$key.db"
+    // Existing installations keep their files in place. New profiles use separate roots.
+    fun bindFiles()=synchronized(Prefs::class.java){
+        if(!sp.contains("original_files")){
+            val owner=if(paired)replicaId else "reserved"
+            check(sp.edit().putString("original_files",owner).commit())
+        }
+    }
+    fun fileRoot(owner:String=ReplicaScope.owner(replicaId)):java.io.File {
+        bindFiles()
+        if(owner==sp.getString("original_files",null))return appContext.filesDir
+        return java.io.File(appContext.filesDir,"profiles/$owner").apply{check(isDirectory || mkdirs())}
+    }
     fun selectReplica(server: String, user: String, device: String) {
         val key=ReplicaPolicy.identity(server,user,device)
         require(key!="unpaired")
         val edit=sp.edit().putString("replica_id",key)
         if (!sp.contains("legacy_owner")) edit.putString("legacy_owner","reserved")
         if (sp.getString("replica_id",null)!=key) {
-            edit.remove("sub_node_id").remove("sub_token").putBoolean("sub_lan",false)
+            edit.remove("health_today").remove("offline_fetched").remove("sub_node_id").remove("sub_token").putBoolean("sub_lan",false)
                 .remove("hello").remove("last_stream_ok").remove("quick_meta")
             for(k in sp.all.keys) if(k.startsWith("wcache_")) edit.remove(k)
         }
@@ -398,14 +410,20 @@ class Prefs(ctx: Context) {
     fun widgetCache(appWidgetId: Int): String? = sp.getString("wcache_$appWidgetId", null)
     fun setWidgetCache(appWidgetId: Int, v: String) = sp.edit().putString("wcache_$appWidgetId", v).apply()
 
+    fun serverPin(base:String):String? = sp.getString("server_key_"+ServerTrust.origin(base),null)
+    fun setServerPin(base:String,pin:String){
+        require(pin.matches(Regex("[0-9a-f]{64}")))
+        check(sp.edit().putString("server_key_"+ServerTrust.origin(base),pin).commit())
+    }
+
     val paired: Boolean get() = token.isNotEmpty() && servers.isNotEmpty()
 
     fun unpair() {
-        if (paired) replicaId
+        bindFiles()
         LocalServer.forgetSession()
-        sp.edit().remove("token").remove("device_id").remove("last_queue_id").remove("active_server")
+        sp.edit().also { e -> sp.all.keys.filter{it.startsWith("wcache_")}.forEach{e.remove(it)} }.remove("token").remove("device_id").remove("last_queue_id").remove("active_server")
             .remove("pass_pair").remove("pass_bio").remove("games_synced").apply()
-        PocketWidgets.refresh(appContext)
+        SwdsWidget.refreshAll(appContext)
     }
 
     /** Состояние для страниц настроек (assets). */
