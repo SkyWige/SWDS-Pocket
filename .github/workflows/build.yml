@@ -43,7 +43,9 @@ jobs:
           if [[ -n "$SIGNING_KEYSTORE_B64" && -n "$SIGNING_PASSWORD" ]]; then
             umask 077
             printf '%s' "$SIGNING_KEYSTORE_B64" | base64 --decode > app/release.jks
-            keytool -list -keystore app/release.jks -alias swds -storepass:env SIGNING_PASSWORD >/dev/null
+            primary_digest=$(keytool -exportcert -alias swds -keystore app/release.jks -storepass:env SIGNING_PASSWORD | sha256sum | cut -d' ' -f1)
+            [[ "$primary_digest" =~ ^[0-9a-f]{64}$ && "$primary_digest" != "$expected" ]] || { echo "::error::Проверьте основной ключ"; exit 1; }
+            echo "primary_digest=$primary_digest" >> "$GITHUB_OUTPUT"
             echo "primary=yes" >> "$GITHUB_OUTPUT"
           elif [[ -n "$SIGNING_KEYSTORE_B64" || -n "$SIGNING_PASSWORD" ]]; then
             echo "::error::Отсутствует один из двух секретов подписи"
@@ -73,19 +75,35 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk "SWDS-Pocket-${{ steps.keys.outputs.version }}.apk"
 
       - name: Проверка подписи каждого APK
+        env:
+          PRIMARY_DIGEST: ${{ steps.keys.outputs.primary_digest }}
         run: |
-          set -eo pipefail
-          SIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          set -euo pipefail
+          export LC_ALL=C
+          SIGNER=$(find -L "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
+          [[ -x "$SIGNER" ]] || { echo "::error::Не найден apksigner"; exit 1; }
+          fallback=0386df058c38a1273000e6ca5c9a8f5bd17b3dbeb04db0bd53a358f39351e621
           for apk in SWDS-Pocket-*.apk; do
-            "$SIGNER" verify --print-certs "$apk" | tee "$apk.txt"
-            digest=$(awk '/Signer #1 certificate SHA-256 digest:/ {print $NF; exit}' "$apk.txt")
-            test -n "$digest"
-            fallback=0386df058c38a1273000e6ca5c9a8f5bd17b3dbeb04db0bd53a358f39351e621
-            if [[ "$apk" == *-fallback.apk ]]; then
-              test "$digest" = "$fallback"
-            else
-              test "$digest" != "$fallback"
+            [[ -f "$apk" ]] || { echo "::error::APK не найден"; exit 1; }
+            "$SIGNER" verify --print-certs "$apk" 2>&1 | tee "$apk.txt"
+            # Android Build Tools: Signer #1 certificate, V2 Signer: certificate, V3.0 Signer: certificate.
+            digest=$(awk '
+              /^[[:space:]]*(V[0-9]+([.][0-9]+)?[[:space:]]+)?Signer([[:space:]]+#[0-9]+)?:?[[:space:]]+certificate SHA-256 digest:/ {
+                sub(/\r$/, "")
+                print tolower($NF)
+              }' "$apk.txt" | sort -u)
+            if ! [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Не удалось определить единственный SHA-256 сертификата $apk. Проверьте вывод apksigner выше."
+              exit 1
             fi
+            if [[ "$apk" == *-fallback.apk ]]; then
+              expected="$fallback"
+            else
+              expected="$PRIMARY_DIGEST"
+              [[ -n "$expected" && "$expected" != "$fallback" ]] || { echo "::error::Не задан отдельный основной сертификат"; exit 1; }
+            fi
+            [[ "$digest" == "$expected" ]] || { echo "::error::Сертификат $apk не совпадает с ожидаемым"; exit 1; }
+            echo "Подпись проверена — $apk"
           done
 
       - name: Удалить временный ключ
@@ -111,7 +129,9 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: SWDS-build-log-${{ github.run_number }}
-          path: build.log
+          path: |
+            build.log
+            SWDS-Pocket-*.apk.txt
           retention-days: 7
 
       - uses: actions/upload-artifact@v6
